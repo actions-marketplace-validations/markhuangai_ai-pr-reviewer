@@ -1,3 +1,5 @@
+/* eslint-disable max-lines */
+
 import {
   GitHubApi,
   GitHubApiError,
@@ -28,6 +30,66 @@ import {
   useWorkspace,
   writeFile,
 } from "./index-test-helpers.js";
+import type {
+  ReviewLifecycleReviewRecord,
+  ReviewLifecycleSnapshot,
+  ReviewLifecycleThreadRecord,
+} from "../src/lib/github-review-lifecycle.js";
+import { staleReviewBody } from "../src/lib/review-lifecycle.js";
+import { DiagnosticLogger } from "../src/lib/diagnostics.js";
+
+test("correlates action phases and cleanup outcomes in diagnostics", async (t) => {
+  const { context, workspace } = await cleanWorkspace(t);
+  useWorkspace(t, workspace);
+  const lines: string[] = [];
+  const diagnostics = new DiagnosticLogger({
+    component: "action",
+    write: (line) => lines.push(line),
+    id: (() => {
+      let index = 0;
+      return () => `action-${++index}`;
+    })(),
+  });
+  const api = {
+    ...emptyConversationApi("review-owner"),
+    getPullRequestFiles: () => Promise.resolve([]),
+  } as unknown as GitHubApi;
+  const result = await runAction(
+    actionReader({ "interact-with-pr": "false" }),
+    [],
+    {
+      createApi: () => api,
+      readEventContext: () => Promise.resolve(context),
+      createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
+      readFiles: () => Promise.resolve([]),
+      runGoals: () =>
+        Promise.resolve([
+          {
+            prompt: "correctness",
+            status: "completed",
+            submission: { summary: "clean", findings: [] },
+          },
+        ]),
+      writeSummary: () => Promise.resolve(),
+    },
+    new AbortController(),
+    diagnostics,
+  );
+  assert.equal(result.skipped, false);
+  const records = lines.map(
+    (line) => JSON.parse(line.slice(line.indexOf("{"))) as Record<string, unknown>,
+  );
+  const operations = new Set(records.map((record) => record.operation));
+  assert.equal(operations.has("action.run"), true);
+  assert.equal(operations.has("action.config.read"), true);
+  assert.equal(operations.has("action.event.read"), true);
+  assert.equal(operations.has("action.diff.capture"), true);
+  assert.equal(operations.has("action.goals.run"), true);
+  assert.equal(operations.has("action.review.aggregate"), true);
+  assert.equal(operations.has("action.summary.write"), true);
+  assert.equal(operations.has("action.context.cleanup"), true);
+  assert.equal(records.at(-1)?.outcome, "success");
+});
 
 test("redaction secrets include configured AI and MCP endpoints", () => {
   const secrets = indexInternals.reviewSecrets(config);
@@ -203,15 +265,32 @@ test("attempts workspace cleanup when context cleanup fails", async (t) => {
   const temporaryWorkspace = join(root, "workspace");
   await mkdir(temporaryWorkspace);
   t.after(() => rm(root, { force: true, recursive: true }));
+  const lines: string[] = [];
+  const diagnostics = new DiagnosticLogger({
+    component: "action",
+    write: (line) => lines.push(line),
+  });
 
   await assert.rejects(
     indexInternals.cleanupReviewArtifacts(
       { cleanup: () => Promise.reject(new Error("context cleanup failed")) },
       { cleanup: () => rm(temporaryWorkspace, { force: true, recursive: true }) },
+      diagnostics,
     ),
     /context cleanup failed/u,
   );
   await assert.rejects(access(temporaryWorkspace));
+  const records = lines.map(
+    (line) => JSON.parse(line.slice(line.indexOf("{"))) as Record<string, unknown>,
+  );
+  const cleanupFailure = records.find(
+    (record) => record.operation === "action.context.cleanup" && record.outcome === "failure",
+  );
+  assert.ok(cleanupFailure);
+  assert.equal(
+    ((cleanupFailure.details as Record<string, unknown>).error as Record<string, unknown>).message,
+    "context cleanup failed",
+  );
 });
 
 test("summary-only URL reviews make GET requests and write one run summary", async (t) => {
@@ -271,6 +350,38 @@ test("summary-only URL reviews make GET requests and write one run summary", asy
     });
     response.statusCode = 200;
     response.setHeader("Content-Type", "application/json");
+    if (request.method === "POST" && request.url === "/graphql") {
+      let body = "";
+      request.on("data", (chunk: Buffer) => {
+        body += chunk.toString("utf8");
+      });
+      request.on("end", () => {
+        const payload = JSON.parse(body) as { readonly query?: string };
+        const connection = {
+          nodes: [],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        };
+        if (payload.query?.includes("AiPrReviewerReviews") === true) {
+          response.end(
+            JSON.stringify({
+              data: { repository: { pullRequest: { reviews: connection } } },
+            }),
+          );
+          return;
+        }
+        if (payload.query?.includes("AiPrReviewerThreads") === true) {
+          response.end(
+            JSON.stringify({
+              data: { repository: { pullRequest: { reviewThreads: connection } } },
+            }),
+          );
+          return;
+        }
+        response.statusCode = 400;
+        response.end(JSON.stringify({ message: "unknown GraphQL query" }));
+      });
+      return;
+    }
     if (request.url === "/user") {
       response.end(JSON.stringify({ login: "review-action" }));
       return;
@@ -352,6 +463,7 @@ test("summary-only URL reviews make GET requests and write one run summary", asy
   );
   const address = server.address();
   assert.ok(address !== null && typeof address === "object");
+  const localApiUrl = `http://127.0.0.1:${address.port}`;
   const previousServerUrl = process.env.GITHUB_SERVER_URL;
   process.env.GITHUB_SERVER_URL = "https://github.com";
   t.after(() => {
@@ -391,7 +503,7 @@ test("summary-only URL reviews make GET requests and write one run summary", asy
   let renderedSummary = "";
 
   const result = await runAction({ get: (name) => values[name] ?? "" }, [], {
-    createApi: (token) => new GitHubApi(token, `http://127.0.0.1:${address.port}`),
+    createApi: (token) => new GitHubApi(token, localApiUrl, undefined, `${localApiUrl}/graphql`),
     readEventContext: () => Promise.resolve(undefined),
     createWorkspace: (context, token) => {
       assert.equal(context.repository, "target/project");
@@ -459,10 +571,8 @@ test("summary-only URL reviews make GET requests and write one run summary", asy
   assert.equal(cleanupCount, 1);
   assert.match(renderedSummary, /Unchecked result/u);
   assert.equal(requests.length, 6);
-  assert.equal(
-    requests.every((request) => request.method === "GET"),
-    true,
-  );
+  assert.equal(requests.filter((request) => request.method === "GET").length, 4);
+  assert.equal(requests.filter((request) => request.method === "POST").length, 2);
   assert.equal(
     requests.every((request) => request.authorization === "Bearer test-token"),
     true,
@@ -471,13 +581,14 @@ test("summary-only URL reviews make GET requests and write one run summary", asy
     requests.some((request) => request.path === "/user"),
     true,
   );
+  assert.equal(requests.filter((request) => request.path === "/graphql").length, 2);
   assert.equal(
-    requests.filter((request) => request.path?.includes("/reviews?") === true).length,
-    1,
+    requests.some((request) => request.path?.includes("/reviews?") === true),
+    false,
   );
   assert.equal(
-    requests.filter((request) => request.path?.includes("/pulls/9/comments?") === true).length,
-    1,
+    requests.some((request) => request.path?.includes("/pulls/9/comments?") === true),
+    false,
   );
   assert.equal(
     requests.filter((request) => request.path?.includes("/issues/9/comments?") === true).length,
@@ -499,31 +610,54 @@ test("skips an identical current-head review by the authenticated user", async (
     ...emptyConversationApi("Review-Owner"),
     getPullRequestRefs: () =>
       Promise.resolve({ headSha: context.headSha, baseSha: context.baseSha }),
-    listReviews: () =>
-      Promise.resolve([
-        {
-          id: 1,
-          author: { login: "review-owner", type: "User" },
-          body: marker,
-          commitId: context.headSha,
-          state: "COMMENTED",
-        },
-      ]),
+    getReviewLifecycleSnapshot: () =>
+      Promise.resolve({
+        reviews: [
+          {
+            nodeId: "review-node-1",
+            databaseId: 1,
+            author: { login: "review-owner", type: "User" },
+            body: marker,
+            commitId: context.headSha,
+            state: "COMMENTED",
+            isMinimized: false,
+          },
+        ],
+        threads: [],
+      }),
   } as unknown as GitHubApi;
-
-  const result = await runAction(reader, [], {
-    createApi: () => api,
-    readEventContext: () => Promise.resolve(context),
-    createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
-    runGoals: () => {
-      goalRuns += 1;
-      return Promise.resolve([]);
-    },
-    writeSummary: () => Promise.resolve(),
+  const diagnosticLines: string[] = [];
+  const diagnostics = new DiagnosticLogger({
+    component: "action",
+    write: (line) => diagnosticLines.push(line),
   });
+
+  const result = await runAction(
+    reader,
+    [],
+    {
+      createApi: () => api,
+      readEventContext: () => Promise.resolve(context),
+      createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
+      runGoals: () => {
+        goalRuns += 1;
+        return Promise.resolve([]);
+      },
+      writeSummary: () => Promise.resolve(),
+    },
+    new AbortController(),
+    diagnostics,
+  );
 
   assert.deepEqual(result, { skipped: true });
   assert.equal(goalRuns, 0);
+  const records = diagnosticLines.map(
+    (line) => JSON.parse(line.slice(line.indexOf("{"))) as Record<string, unknown>,
+  );
+  assert.equal(
+    records.some((record) => record.operation === "action.run" && record.outcome === "skipped"),
+    true,
+  );
 });
 
 test("passes immutable context snapshots to goals and cleans them after the run", async (t) => {
@@ -815,4 +949,217 @@ test("reviews the captured event refs without querying their live state", async 
   assert.equal(result.skipped, false);
   assert.equal(refReads, 0);
   assert.equal(postedReviews, 1);
+});
+
+test("reconciles interactive lifecycle state before and after the current review", async (t) => {
+  const { context, workspace } = await cleanWorkspace(t);
+  useWorkspace(t, workspace);
+  const oldSha = "a".repeat(40);
+  const findingReview: ReviewLifecycleReviewRecord = {
+    nodeId: "finding-review-node",
+    databaseId: 22,
+    author: { login: "review-action", type: "User" },
+    body: `<!-- ai-pr-reviewer:v3:${oldSha}:${"d".repeat(64)} -->\n## 🔎 AI review\n\nSee the inline comments for details.`,
+    commitId: oldSha,
+    state: "COMMENTED",
+    submittedAt: "2026-08-31T00:00:00Z",
+    isMinimized: false,
+  };
+  const cleanReview: ReviewLifecycleReviewRecord = {
+    nodeId: "clean-review-node",
+    databaseId: 21,
+    author: { login: "review-action", type: "User" },
+    body: `<!-- ai-pr-reviewer:v3:${oldSha}:${"e".repeat(64)} -->\n## ✨ Good job!\n\nNo actionable issues found.`,
+    commitId: oldSha,
+    state: "APPROVED",
+    submittedAt: "2026-08-31T00:00:00Z",
+    isMinimized: false,
+  };
+  const findingThread: ReviewLifecycleThreadRecord = {
+    nodeId: "finding-thread-node",
+    isResolved: true,
+    isOutdated: true,
+    path: "review.txt",
+    line: 1,
+    originalLine: 1,
+    reviewId: findingReview.databaseId,
+    reviewNodeId: findingReview.nodeId,
+    comments: [
+      {
+        nodeId: "finding-comment-node",
+        databaseId: 220,
+        reviewId: findingReview.databaseId,
+        reviewNodeId: findingReview.nodeId,
+        author: { login: "review-action", type: "User" },
+        body: "Old finding",
+        commitId: oldSha,
+        createdAt: "2026-08-31T00:00:00Z",
+        updatedAt: "2026-08-31T00:00:00Z",
+      },
+    ],
+  };
+  const snapshot: ReviewLifecycleSnapshot = {
+    reviews: [cleanReview, findingReview],
+    threads: [findingThread],
+  };
+  const calls: string[] = [];
+  const api = {
+    ...emptyConversationApi("review-action"),
+    getReviewLifecycleSnapshot: () => Promise.resolve(snapshot),
+    getPullRequestHeadSha: () => Promise.resolve(context.headSha),
+    updateSubmittedReview: (nodeId: string, body: string) => {
+      calls.push(`update:${nodeId}:${body}`);
+      return Promise.resolve();
+    },
+    dismissSubmittedReview: (nodeId: string, message: string) => {
+      calls.push(`dismiss:${nodeId}:${message}`);
+      return Promise.resolve();
+    },
+    updateReviewComment: () => Promise.resolve(),
+    resolveReviewThread: () => Promise.resolve(),
+    minimizeComment: (nodeId: string) => {
+      calls.push(`minimize:${nodeId}`);
+      return Promise.resolve();
+    },
+    createReview: () => {
+      calls.push("create");
+      return Promise.resolve();
+    },
+  } as unknown as GitHubApi;
+  const result = await runAction(actionReader(), [], {
+    createApi: () => api,
+    readEventContext: () => Promise.resolve(context),
+    createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
+    runGoals: () =>
+      Promise.resolve([
+        {
+          prompt: "correctness",
+          status: "completed",
+          submission: { summary: "clean", findings: [] },
+        },
+      ]),
+    writeSummary: () => Promise.resolve(),
+  });
+  assert.equal(result.skipped, false);
+  assert.deepEqual(calls, [
+    `dismiss:clean-review-node:Superseded by new changes at ${context.headSha}; this automated approval is no longer current.`,
+    `update:clean-review-node:${staleReviewBody(cleanReview, context.headSha)}`,
+    "create",
+    "minimize:finding-review-node",
+  ]);
+});
+
+test("keeps lifecycle mutations disabled in summary-only mode", async (t) => {
+  const { context, workspace } = await cleanWorkspace(t);
+  useWorkspace(t, workspace);
+  let lifecycleReads = 0;
+  let lifecycleMutations = 0;
+  const api = {
+    ...emptyConversationApi("review-action"),
+    getReviewLifecycleSnapshot: () => {
+      lifecycleReads += 1;
+      return Promise.resolve({ reviews: [], threads: [] });
+    },
+    updateSubmittedReview: () => {
+      lifecycleMutations += 1;
+      return Promise.resolve();
+    },
+    dismissSubmittedReview: () => {
+      lifecycleMutations += 1;
+      return Promise.resolve();
+    },
+    updateReviewComment: () => {
+      lifecycleMutations += 1;
+      return Promise.resolve();
+    },
+    resolveReviewThread: () => {
+      lifecycleMutations += 1;
+      return Promise.resolve();
+    },
+    minimizeComment: () => {
+      lifecycleMutations += 1;
+      return Promise.resolve();
+    },
+  } as unknown as GitHubApi;
+  const result = await runAction(actionReader({ "interact-with-pr": "false" }), [], {
+    createApi: () => api,
+    readEventContext: () => Promise.resolve(context),
+    createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
+    runGoals: () =>
+      Promise.resolve([
+        {
+          prompt: "correctness",
+          status: "completed",
+          submission: { summary: "clean", findings: [] },
+        },
+      ]),
+    writeSummary: () => Promise.resolve(),
+  });
+  assert.equal(result.skipped, false);
+  assert.equal(lifecycleReads, 1);
+  assert.equal(lifecycleMutations, 0);
+});
+
+test("publishes 25 inline findings and writes overflow to the run summary", async (t) => {
+  const { context, workspace } = await cleanWorkspace(t);
+  useWorkspace(t, workspace);
+  const files = Array.from({ length: 26 }, (_, index) => ({
+    path: `src/change-${String(index).padStart(2, "0")}.ts`,
+    status: "modified",
+    additions: 1,
+    deletions: 0,
+    changes: 1,
+    patch: "@@ -0,0 +1 @@\n+change",
+    addedLines: new Set([1]),
+  }));
+  let request: PullRequestReviewRequest | undefined;
+  let summary = "";
+  let summaryWrites = 0;
+  const publicationOrder: string[] = [];
+  const api = {
+    ...emptyConversationApi("review-action"),
+    createReview: (_context: PullRequestContext, reviewRequest: PullRequestReviewRequest) => {
+      publicationOrder.push("review");
+      request = reviewRequest;
+      return Promise.resolve();
+    },
+  } as unknown as GitHubApi;
+
+  const result = await runAction(actionReader(), [], {
+    createApi: () => api,
+    readEventContext: () => Promise.resolve(context),
+    createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
+    readFiles: () => Promise.resolve(files),
+    runGoals: () =>
+      Promise.resolve([
+        {
+          prompt: "correctness",
+          status: "completed",
+          submission: {
+            summary: "overflow",
+            findings: files.map((file, index) => ({
+              title: `Finding ${String(index).padStart(2, "0")}`,
+              severity: "MODERATE" as const,
+              body: `Evidence ${index}`,
+              path: file.path,
+              line: 1,
+            })),
+          },
+        },
+      ]),
+    writeSummary: (summaryContext, review, goals) => {
+      publicationOrder.push("summary");
+      summaryWrites += 1;
+      summary = buildRunSummary(summaryContext, review, goals);
+      return Promise.resolve();
+    },
+  });
+
+  assert.equal(result.review?.inlineFindings.length, 25);
+  assert.equal(result.review?.omittedFindings.length, 1);
+  assert.equal(request?.comments.length, 25);
+  assert.doesNotMatch(request?.body ?? "", /Finding 25|### Findings/u);
+  assert.equal(summaryWrites, 1);
+  assert.deepEqual(publicationOrder, ["summary", "review"]);
+  assert.match(summary, /Finding 25/u);
 });

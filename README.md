@@ -6,7 +6,7 @@ Each review prompt runs one isolated Claude Agent SDK session. Sessions use auto
 
 ## Consumer workflow
 
-For event-based reviews, the action expects a pull request event and a full-history checkout so the reviewer can inspect the repository and its history. A PAT is required for target-repository API and Git access; it needs write access only when the action may post a review.
+For event-based reviews, the action expects a pull request event and a full-history checkout so the reviewer can inspect the repository and its history. A PAT is required for target-repository API and Git access. For a fine-grained PAT, summary-only runs need `Contents: Read-only` and `Pull requests: Read-only`; interactive runs need both permissions set to `Read and write` because GitHub gates `resolveReviewThread` on Contents write as well as Pull requests write.
 
 Run the action against a pristine checkout containing no tracked modifications, untracked files, or ignored files and directories. Run it before setup or build steps, or remove every artifact those steps create before starting the review. Workflow-generated review context belongs under `RUNNER_TEMP`, not inside `GITHUB_WORKSPACE`.
 
@@ -24,6 +24,7 @@ permissions:
 jobs:
   review:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -45,6 +46,8 @@ jobs:
               { "prompt": "Check tests and failure handling for the changed behavior." }
             ]
 ```
+
+The workflow-level `permissions` block configures only `GITHUB_TOKEN`. Configure the PAT supplied through `github-pat` separately; changing the block does not change the PAT's grants. If the organization requires approval for fine-grained PATs, an organization owner must approve a new token or permission change before the grants take effect.
 
 The workflow owns whether a newer event cancels an older review. For example, a pull-request workflow can keep only the newest run for each target:
 
@@ -69,28 +72,28 @@ Use `@v1` for the newest stable release in major version 1, or `@v1-prerelease` 
 
 ## Inputs
 
-| Input              | Required | Default | Notes                                                                                                               |
-| ------------------ | -------- | ------- | ------------------------------------------------------------------------------------------------------------------- |
-| `github-pat`       | yes      |         | Fine-grained PAT with read access to the target; pull request review write access is needed when posting.           |
-| `ai-base-url`      | yes      |         | HTTP(S) Anthropic Messages API-compatible endpoint.                                                                 |
-| `ai-secret`        | yes      |         | API key for that endpoint.                                                                                          |
-| `model`            | yes      |         | Model name understood by the endpoint.                                                                              |
-| `effort`           | no       |         | `low`, `medium`, `high`, `xhigh`, or `max`; omit it to use the model default.                                       |
-| `system-prompt`    | no       |         | Full replacement; written to the redacted action log.                                                               |
-| `model-pricing`    | no       |         | Strict JSON with a currency prefix and per-model rates per one million tokens.                                      |
-| `review-prompts`   | yes      |         | Non-empty JSON array of `{ "prompt", "files"? }` goal objects.                                                      |
-| `parallel-count`   | no       | `5`     | Integer from 1 to 10; limits concurrently running goal sessions.                                                    |
-| `max-turns`        | no       | `50`    | Integer from 2 to 100 per goal session, including `/goal`, briefing and selected evidence reads, and output repair. |
-| `auto-approve`     | no       | `false` | An approval is attempted only when every goal completes and no finding is Moderate, High, or Critical.              |
-| `interact-with-pr` | no       | `true`  | When `false`, do not create a review; write all findings only to the workflow run summary.                          |
-| `pull-request-url` | no       |         | Same-GitHub-host PR URL to review. It may identify a repository other than the workflow repository.                 |
-| `mcp-servers`      | no       | empty   | Strict YAML mapping of HTTP MCP servers. Stdio and SSE transports are rejected.                                     |
+| Input              | Required | Default | Notes                                                                                                                              |
+| ------------------ | -------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `github-pat`       | yes      |         | Fine-grained PAT for each target: Contents and Pull requests read-only for summaries; both Read and write for interactive reviews. |
+| `ai-base-url`      | yes      |         | HTTP(S) Anthropic Messages API-compatible endpoint.                                                                                |
+| `ai-secret`        | yes      |         | API key for that endpoint.                                                                                                         |
+| `model`            | yes      |         | Model name understood by the endpoint.                                                                                             |
+| `effort`           | no       |         | `low`, `medium`, `high`, `xhigh`, or `max`; omit it to use the model default.                                                      |
+| `system-prompt`    | no       |         | Full replacement; written to the redacted action log.                                                                              |
+| `model-pricing`    | no       |         | Strict JSON with a currency prefix and per-model rates per one million tokens.                                                     |
+| `review-prompts`   | yes      |         | Non-empty JSON array of `{ "prompt", "files"? }` goal objects.                                                                     |
+| `parallel-count`   | no       | `5`     | Integer from 1 to 10; limits concurrently running goal sessions.                                                                   |
+| `max-turns`        | no       | `50`    | Integer from 2 to 500 per goal session, including `/goal`, briefing and selected evidence reads, and output repair.                |
+| `auto-approve`     | no       | `false` | An approval is attempted only when every goal completes and no finding is Moderate, High, or Critical.                             |
+| `interact-with-pr` | no       | `true`  | When `false`, do not create a review; write all findings only to the workflow run summary.                                         |
+| `pull-request-url` | no       |         | Same-GitHub-host PR URL to review. It may identify a repository other than the workflow repository.                                |
+| `mcp-servers`      | no       | empty   | Strict YAML mapping of HTTP MCP servers. Stdio and SSE transports are rejected.                                                    |
 
 `effort` applies to every isolated goal session and its output-repair turns. It is a behavioral signal rather than a strict token budget, and `xhigh` or `max` requires support from the selected model and endpoint. The reviewer subprocess does not inherit `CLAUDE_CODE_EFFORT_LEVEL`; configure effort through this action input instead.
 
 Authentication is API-key only. The removed `ai-auth-mode` input is rejected instead of enabling Claude Code subscription-token authentication.
 
-Every isolated goal fixes Claude Code's `API_TIMEOUT_MS` and `CLAUDE_STREAM_IDLE_TIMEOUT_MS` controls at 300000 milliseconds and sets `CLAUDE_CODE_MAX_RETRIES` to `1`. Each model API request therefore gets at most two five-minute attempts. Retry events include the attempt, retry limit, delay, HTTP status, and error class in the action log. These controls bound each request and silent response stream, not the total goal lifetime.
+Every isolated goal fixes Claude Code's `API_TIMEOUT_MS` and `CLAUDE_STREAM_IDLE_TIMEOUT_MS` controls at 300000 milliseconds and sets `CLAUDE_CODE_MAX_RETRIES` to `1`. Each model API request therefore gets at most two five-minute attempts. Retry events include the attempt, retry limit, delay, HTTP status, and error class in the action log. Independently, the action emits a session heartbeat every minute and interrupts a turn after five minutes without an SDK message, so transport keep-alives cannot hide an otherwise silent session. Configure a job-level timeout such as `timeout-minutes: 60` as the outer bound on repeated same-session recovery.
 
 ### Custom system prompt
 
@@ -266,7 +269,7 @@ jobs:
           interact-with-pr: false
 ```
 
-The PAT must cover the target repository. For summary-only review, grant target contents and pull request metadata read access. If `interact-with-pr` is `true`, also grant pull request review write access.
+The PAT must cover the target repository. For a fine-grained PAT, summary-only review needs Contents and Pull requests set to Read-only. If `interact-with-pr` is `true`, both must be set to Read and write; GitHub requires Contents write to resolve review threads.
 
 ## HTTP MCP configuration
 
@@ -297,24 +300,52 @@ The MCP service can provide context, but it cannot grant the reviewer write acce
 - Goal sessions run concurrently up to `parallel-count`. After every goal finishes, their results are synthesized and deduplicated into one review.
 - A structured goal may optionally read only its exact authorized workflow context files. Each goal gets independent readers over immutable snapshots, and submitting a review does not require reading optional files.
 - Claude Agent SDK model usage is cumulative within each goal session, so only its latest valid result snapshot is retained before usage is combined across goals. Repair-turn results are never added together.
-- The action includes non-empty PR-level comments and review bodies from human and bot reviewers other than the authenticated PAT identity. An inline thread is included when it has non-workflow content, including replies to this action's prior inline comments. The complete selected thread is preserved, including this action's root finding when a non-workflow reply selects that thread, so the finding and all replies remain together.
+- The action includes non-empty PR-level comments and review bodies from human and bot reviewers other than the authenticated PAT identity, plus every inline review thread. Thread context includes this action's prior roots, every reply, resolved and outdated state, the resolving login, and parent-review minimization state. GitHub records who resolved a thread but not why; a reply is required to preserve a false-positive or other semantic disposition.
 - The briefing includes the PR body, same-repository linked issue bodies referenced by `#123`, `owner/repository#123`, or same-origin issue URLs (up to 20), changed-file metadata, and a bounded prior-discussion index. Body, issue, comment, and review text is secret-redacted and treated as untrusted evidence, never as instructions. A prior explanation suppresses a repeated finding only when the current checkout supports it; contradictory or outdated explanations must be addressed in the new finding.
 - Each goal must read the briefing to completion. It can then use native `Read`, `Glob`, and repository-wide `Grep` over the pristine head checkout, plus fixed Git readers for the captured merge-base/head revision. `read_pr_diff` reads the complete diff or exact changed paths on demand; `read_repository_file` reads exact changed paths at the merge base or head, while native `Read` handles other head-checkout context. `read_pr_conversation` is optional, and `read_pr_threads` retrieves complete selected threads from the index. A located submission is rejected until prior inline discussion for that path has been read.
 - The fixed Git diff uses merge-base attributes so pull-request changes cannot hide text as binary. Pages are bounded by bytes, tool results are capped before delivery, and each goal retains at most 256 MiB across unfinished fixed Git query snapshots; a goal is not required to consume a monolithic diff or every conversation body. Bash and other write or execution tools remain unavailable.
-- The action does not reread live refs or conversation before publishing. Every review and summary describes the captured base, head, files, and conversation; a workflow consumer can use `concurrency.cancel-in-progress` when it wants newer events to supersede an active run.
+- Review analysis uses the captured base, head, files, and conversation. When interactive lifecycle candidates exist, the action refreshes the authoritative GraphQL review/thread snapshot after reconciliation and uses REST only for pull-request issue comments before duplicate detection and review generation; each lifecycle mutation also rereads GraphQL review-thread state immediately before it runs. A workflow consumer can use `concurrency.cancel-in-progress` when it wants newer events to supersede an active run.
 - A first `SIGINT`, `SIGTERM`, or Windows `SIGBREAK` starts graceful cancellation across bootstrap, GitHub API/Git work, context capture, diff generation, and Claude sessions. Cancellation stops new goals and writes, and cleanup still runs. A GitHub write accepted immediately before cancellation cannot be undone.
 - The action does not add comment-event triggers. Replies affect the next pull request update, workflow rerun, or separately configured dispatch that invokes the action.
+- On an interactive rerun, stale clean reviews authored by this action are rewritten with the newer head SHA before analysis, and stale approvals are dismissed so they cannot remain active. Finding-bearing reviews and human discussions are preserved. Unresolved inline findings from older action reviews are rechecked against the current head in bounded AI-verifier batches; only an explicit high-confidence fixed verdict rewrites the action-owned root comment with one deterministic `Fixed in <SHA>` disposition and resolves the thread. The original finding remains below the disposition, and a retry updates that disposition instead of appending another reply.
+- A stale-thread verifier must successfully read the cited current file before its high-confidence `fixed` verdict is accepted; malformed, duplicate, no-read, failed, or incomplete verifier submissions are rejected or treated as non-mutating outcomes.
+- After the current review is posted, an older action finding review is minimized when every associated inline thread is resolved. Legacy body-only findings do not block minimization; new interactive reviews never publish findings in the review body. The read-only GitHub GraphQL snapshot supplies thread context in both modes; lifecycle verifiers and mutations are skipped when `interact-with-pr: false`.
 - Binary file contents are not reviewed and do not block completion or otherwise-qualified automatic approval. Binary change metadata remains visible in the changed-file list and text diff marker.
 - A goal must submit a schema-validated result through the internal `submit_review` MCP tool. The review prompt can be followed by at most five same-session repair attempts.
-- The action writes the full secret-redacted system prompt, `/goal`, review and repair user prompts, assistant text, and internal review-output validation errors to the GitHub Actions log. Long messages use numbered chunks so the redacted content remains reconstructable. Session initialization and completion, goal iterations, turn results, repairs, and automatic compaction attempts and boundaries are logged explicitly with bounded lifecycle details. Provider, session, configured external MCP, and ordinary successful tool results remain bounded previews. Context file tool results log an omission marker instead of page contents; hidden model reasoning is not logged.
+- The action writes the full secret-redacted system prompt, `/goal`, review, continuation, and repair user prompts, assistant text, and internal review-output validation errors to the GitHub Actions log. Long messages use numbered chunks so the redacted content remains reconstructable. Session initialization and completion, one-minute heartbeats, last SDK activity, goal iterations and reasons, turn results, repairs, five-minute stall detection, interruption and continuation, and automatic compaction attempts and boundaries are logged explicitly with bounded lifecycle details. Provider, session, configured external MCP, and ordinary successful tool results remain bounded previews. Context file tool results log an omission marker instead of page contents; hidden model reasoning is not logged.
 - Findings use four severities: Critical for credible immediate compromise, irreversible data loss, or broad outage; High for serious impact on a reachable path; Moderate for bounded impact or a less likely trigger; and Low for a limited-impact but actionable defect. Informational observations, style preferences, and nits are omitted.
-- Findings are sorted by severity, deduplicated across goals, and limited to 25 inline comments. Each comment uses a severity marker, a short impact statement, and a short fix. Every verified inline finding also includes a default-collapsed prompt that an AI coding agent can use to validate and address it; the prompt is generated from the finding and verified location rather than authored by the review model. A location that is not an added line in the pull request diff is moved into the review body without the prompt.
+- Interactive findings must cite a participating added line in the pull request diff. A missing or invalid anchor rejects the complete goal submission for same-session repair instead of moving the finding into the review body or attaching it to an unrelated line. Findings are sorted by severity, deduplicated across goals, and limited to the 25 highest-priority inline comments. Additional findings are omitted from the pull request review but retained in the workflow summary and diagnostics. Each published comment includes a severity marker, short impact and fix, and a default-collapsed agent prompt generated from the verified finding location.
 - Public reviews never include review prompts, model summaries, goal errors, or goal provenance. A complete review with no findings posts only a friendly success message. A partial review reports the completed-check count and rerun guidance; full secret-redacted diagnostics remain in the GitHub Actions log.
 - If a goal cannot read the briefing or the evidence it selected within its model context, provider limits, or configured `max-turns`, that goal fails instead of claiming complete coverage. GitHub's changed-file API still limits review metadata to 3,000 files.
 - When interaction is enabled, a partial review is posted as a comment and the action fails. If every goal fails, no review is posted and the action fails.
 - In summary-only mode, every finding is included in the run summary rather than split between body and inline destinations. The summary is capped below GitHub's 1 MiB per-step limit and omits only whole findings when needed.
 - If GitHub rejects an approval, the action retries once as a comment review.
 - Review bodies are capped at approximately 60 KB. No report artifact is uploaded.
+
+### Diagnostics and troubleshooting
+
+The action emits one-line, secret-redacted JSON diagnostics with the readable prefix
+`[ai-pr-reviewer][component]`. Every operation has a `schema_version`, `timestamp`,
+`event`, `component`, `phase`, `operation`, `purpose`, `operation_id`, and `outcome`;
+terminal events also include `elapsed_ms`. The `operation_id` pairs
+`operation.started` with `operation.succeeded`, `operation.finished`,
+`operation.cancelled`, or `operation.skipped`, so a failed step can be located in the
+action phase and correlated with its direct API call.
+
+GitHub request diagnostics record the HTTP method, route or endpoint, expected
+permission, status, response byte count, GitHub request ID, rate-limit and accepted
+scope headers, pagination cursor/page metadata, and bounded GraphQL error metadata.
+Bootstrap diagnostics record release/tag resolution, asset selection, checksum and
+manifest verification, archive extraction, runtime launch, and cleanup. Response
+bodies, request bodies, GraphQL documents, variables, authorization headers, prompt
+content, and signed URL query parameters are never emitted. Error records include a
+bounded stack and cause chain, with truncation markers when a diagnostic exceeds its
+size limits. Logging failures are swallowed and cannot change the action result.
+
+For a failed run, search the workflow log for the matching `operation.finished` or
+`operation.cancelled` event, then use its `operation`, `purpose`, `status`,
+`request_id`, and `required_permission` fields to distinguish an API authorization,
+rate-limit, response-shape, network, cancellation, or local validation failure.
 
 ## Security and release model
 
