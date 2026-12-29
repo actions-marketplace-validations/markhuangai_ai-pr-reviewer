@@ -13,7 +13,7 @@ permissions:
 jobs:
   quality:
     name: Node 24 quality
-    runs-on: docker-runner
+    runs-on: ubuntu-latest
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -35,6 +35,8 @@ jobs:
         run: npm audit --audit-level=high
       - name: Check formatting, lint, types, and unit tests
         run: npm run check
+      - name: Validate Codex through pinned Responses-compatible proxies
+        run: npm run test:codex-proxies
       - name: Build compiled runtime and bootstrap
         run: npm run build && npm run bundle:bootstrap
       - name: Verify reproducible compiled runtime
@@ -45,6 +47,7 @@ jobs:
           generated=(
             dist/bootstrap.js
             dist/lib/diagnostics.js
+            dist/lib/redaction.js
             dist/lib/bootstrap/archive.js
             dist/lib/bootstrap/cancellation.js
             dist/lib/bootstrap/version.js
@@ -58,7 +61,7 @@ jobs:
 
   codeql:
     name: CodeQL
-    runs-on: docker-runner
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       security-events: write

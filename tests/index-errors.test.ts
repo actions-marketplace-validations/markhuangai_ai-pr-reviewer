@@ -322,7 +322,7 @@ test("keeps immutable body-read failures redacted through action lifecycle spans
               cleanup: () => Promise.resolve(),
             } as unknown as ContextFileArtifact),
           readFiles: () => Promise.resolve([]),
-          runGoals: () => Promise.resolve([]),
+          runGoals: () => Promise.resolve({ goals: [] }),
           writeSummary: () => Promise.resolve(),
         },
         new AbortController(),
@@ -403,13 +403,20 @@ test("cancellation prevents new summaries and pull request writes", async (t) =>
           ) => {
             assert.equal(receivedController, controller);
             controller.abort(reason);
-            return Promise.resolve([
-              {
-                prompt: "correctness",
-                status: "completed",
-                submission: { summary: "clean", findings: [] },
-              },
-            ]);
+            return Promise.resolve({
+              goals: [
+                {
+                  inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+                  prompt: "correctness",
+                  status: "completed",
+                  submission: {
+                    limitations: [],
+                    summary: "clean",
+                    findings: [],
+                  },
+                },
+              ],
+            });
           },
           writeSummary: () => {
             summaries += 1;
@@ -463,13 +470,20 @@ test("correlates full action cleanup failures with the parent failure", async (t
             cleanup: () => Promise.reject(new Error("context cleanup failed")),
           } as unknown as ContextFileArtifact),
         runGoals: () =>
-          Promise.resolve([
-            {
-              prompt: "correctness",
-              status: "completed",
-              submission: { summary: "clean", findings: [] },
-            },
-          ]),
+          Promise.resolve({
+            goals: [
+              {
+                inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+                prompt: "correctness",
+                status: "completed",
+                submission: {
+                  limitations: [],
+                  summary: "clean",
+                  findings: [],
+                },
+              },
+            ],
+          }),
         writeSummary: () => Promise.resolve(),
       },
       new AbortController(),
@@ -514,7 +528,7 @@ test("rejects mismatched event URL targets", async (t) => {
         createApi: () => api,
         readEventContext: () => Promise.resolve(context),
         createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
-        runGoals: () => Promise.resolve([]),
+        runGoals: () => Promise.resolve({ goals: [] }),
         writeSummary: () => Promise.resolve(),
       },
     ),
@@ -536,7 +550,7 @@ test("writes failed and partial summary-only results before reporting failure", 
     createApi: () => api,
     readEventContext: () => Promise.resolve(context),
     createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
-    runGoals: () => Promise.resolve(goals),
+    runGoals: () => Promise.resolve({ goals: goals }),
     writeSummary: (
       summaryContext: PullRequestContext,
       review: NonNullable<Awaited<ReturnType<typeof runAction>>["review"]>,
@@ -551,7 +565,14 @@ test("writes failed and partial summary-only results before reporting failure", 
     runAction(
       actionReader({ "interact-with-pr": "false" }),
       [],
-      dependencies([{ prompt: "correctness", status: "failed", error: "provider failed" }]),
+      dependencies([
+        {
+          inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+          prompt: "correctness",
+          status: "failed",
+          error: "provider failed",
+        },
+      ]),
     ),
     /All review goals failed/u,
   );
@@ -563,8 +584,22 @@ test("writes failed and partial summary-only results before reporting failure", 
       }),
       [],
       dependencies([
-        { prompt: "one", status: "completed", submission: { summary: "clean", findings: [] } },
-        { prompt: "two", status: "failed", error: "provider failed" },
+        {
+          inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+          prompt: "one",
+          status: "completed",
+          submission: {
+            summary: "clean",
+            findings: [],
+            limitations: [],
+          },
+        },
+        {
+          inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+          prompt: "two",
+          status: "failed",
+          error: "provider failed",
+        },
       ]),
     ),
     /partial result/u,
@@ -595,25 +630,28 @@ test("does not post an interactive review when every goal fails", async (t) => {
       readEventContext: () => Promise.resolve(context),
       createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
       runGoals: () =>
-        Promise.resolve([
-          {
-            prompt: "correctness",
-            status: "failed",
-            error: "failed",
-            tokenUsage: {
-              complete: true,
-              models: [
-                {
-                  model: "review-model",
-                  inputTokens: 4,
-                  outputTokens: 3,
-                  cacheReadInputTokens: 2,
-                  cacheCreationInputTokens: 1,
-                },
-              ],
+        Promise.resolve({
+          goals: [
+            {
+              inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+              prompt: "correctness",
+              status: "failed",
+              error: "failed",
+              tokenUsage: {
+                complete: true,
+                models: [
+                  {
+                    model: "review-model",
+                    inputTokens: 4,
+                    outputTokens: 3,
+                    cacheReadInputTokens: 2,
+                    cacheCreationInputTokens: 1,
+                  },
+                ],
+              },
             },
-          },
-        ]),
+          ],
+        }),
       writeSummary: (summaryContext, review, goals) => {
         summaries.push(buildRunSummary(summaryContext, review, goals));
         return Promise.resolve();
@@ -697,4 +735,57 @@ test("main treats cancellation as a clean stop", async (t) => {
   );
   assert.doesNotMatch(output.join(""), /::error::/u);
   assert.equal(process.exitCode, previousExitCode);
+});
+
+test("interactive summary errors and cancellation stop PR publication", async (t) => {
+  const { context, workspace } = await cleanWorkspace(t);
+  useWorkspace(t, workspace);
+  for (const outcome of ["failure", "cancellation"]) {
+    const controller = new AbortController();
+    let reviews = 0;
+    let summaries = 0;
+    const api = {
+      ...emptyConversationApi(),
+      createReview: () => {
+        reviews += 1;
+        return Promise.resolve();
+      },
+    } as unknown as GitHubApi;
+    await assert.rejects(
+      runAction(
+        actionReader(),
+        [],
+        {
+          createApi: () => api,
+          readEventContext: () => Promise.resolve(context),
+          createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
+          runGoals: () =>
+            Promise.resolve({
+              goals: [
+                {
+                  prompt: "check",
+                  status: "completed",
+                  inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+                  submission: {
+                    summary: "done",
+                    findings: [],
+                    limitations: [{ paths: [], reason: "Optional verification unavailable." }],
+                  },
+                },
+              ],
+            }),
+          writeSummary: () => {
+            summaries += 1;
+            if (outcome === "failure") return Promise.reject(new Error("Summary write failed."));
+            controller.abort(new CancellationError("SIGTERM"));
+            return Promise.resolve();
+          },
+        },
+        controller,
+      ),
+      outcome === "failure" ? /Summary write failed/u : /cancelled/u,
+    );
+    assert.equal(summaries, 1);
+    assert.equal(reviews, 0);
+  }
 });

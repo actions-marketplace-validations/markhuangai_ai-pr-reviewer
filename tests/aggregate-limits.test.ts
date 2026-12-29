@@ -1,7 +1,9 @@
+import { invalidInteractiveFindingLocations } from "../src/runtime/review-submission.js";
 import { strict as assert } from "node:assert";
 import test from "node:test";
 
 import {
+  reviewMarker,
   aggregateInternals,
   aggregateReview,
   buildReviewBody,
@@ -10,6 +12,8 @@ import {
 } from "../src/lib/aggregate.js";
 import type { GoalResult } from "../src/lib/types.js";
 import { config, context, files } from "./aggregate-test-fixtures.js";
+import { buildCoverageDetails } from "../src/lib/review-coverage.js";
+import { redact, redactGoalResults } from "../src/lib/redaction.js";
 
 test("keeps verified findings at separate locations distinct", () => {
   const review = aggregateReview(
@@ -29,9 +33,11 @@ test("keeps verified findings at separate locations distinct", () => {
     ],
     [
       {
+        inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
         prompt: "locations",
         status: "completed",
         submission: {
+          limitations: [],
           summary: "two locations",
           findings: [
             {
@@ -59,9 +65,11 @@ test("keeps verified findings at separate locations distinct", () => {
 test("keeps distinct non-Latin findings separate", () => {
   const review = aggregateReview(context, config, files, [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "中文",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "中文",
         findings: [
           { title: "安全问题", severity: "HIGH", body: "这里存在安全缺陷。" },
@@ -76,9 +84,11 @@ test("keeps distinct non-Latin findings separate", () => {
 test("preserves distinct claimed locations for unverified findings", () => {
   const review = aggregateReview(context, config, files, [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "locations",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "locations",
         findings: [
           {
@@ -106,9 +116,11 @@ test("preserves distinct claimed locations for unverified findings", () => {
 
 test("bounds an oversized merged inline comment", () => {
   const goals: readonly GoalResult[] = Array.from({ length: 10 }, (_, index) => ({
+    inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
     prompt: `goal-${index}`,
     status: "completed",
     submission: {
+      limitations: [],
       summary: "large",
       findings: [
         {
@@ -139,9 +151,11 @@ test("publishes only the top 25 verified findings and retains overflow in the ru
   }));
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "overflow",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "overflow",
         findings: changedFiles.map((file, index) => ({
           title: `Finding ${String(index).padStart(2, "0")}`,
@@ -172,9 +186,11 @@ test("publishes only the top 25 verified findings and retains overflow in the ru
 
 test("bounds merged evidence while retaining omitted findings in the run summary", () => {
   const duplicateGoals: readonly GoalResult[] = Array.from({ length: 50 }, (_, index) => ({
+    inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
     prompt: `duplicate-${index}`,
     status: "completed",
     submission: {
+      limitations: [],
       summary: "duplicate",
       findings: [
         {
@@ -203,9 +219,11 @@ test("bounds merged evidence while retaining omitted findings in the run summary
     [
       ...duplicateGoals,
       {
+        inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
         prompt: "later",
         status: "completed",
         submission: {
+          limitations: [],
           summary: "later",
           findings: [
             {
@@ -228,9 +246,11 @@ test("bounds merged evidence while retaining omitted findings in the run summary
 test("omits unverified findings from the review body while retaining them in the run summary", () => {
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "PRIVATE OVERSIZED GOAL ".repeat(30_000),
       status: "completed",
       submission: {
+        limitations: [],
         summary: "PRIVATE OVERSIZED SUMMARY",
         findings: [
           {
@@ -259,9 +279,11 @@ test("omits unverified findings from the review body while retaining them in the
 test("writes every published and omitted finding to a complete run summary", () => {
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "PRIVATE REVIEW GOAL",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "PRIVATE MODEL SUMMARY",
         findings: [
           {
@@ -295,11 +317,21 @@ test("writes every published and omitted finding to a complete run summary", () 
 test("labels partial and all-failed run summaries", () => {
   const partialGoals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "completed",
       status: "completed",
-      submission: { summary: "clean", findings: [] },
+      submission: {
+        limitations: [],
+        summary: "clean",
+        findings: [],
+      },
     },
-    { prompt: "failed", status: "failed", error: "PRIVATE FAILURE" },
+    {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
+      prompt: "failed",
+      status: "failed",
+      error: "PRIVATE FAILURE",
+    },
   ];
   const partialReview = aggregateReview(context, config, files, partialGoals);
   const partialSummary = buildRunSummary(context, partialReview, partialGoals);
@@ -309,8 +341,18 @@ test("labels partial and all-failed run summaries", () => {
   assert.doesNotMatch(partialSummary, /PRIVATE FAILURE/u);
 
   const failedGoals: readonly GoalResult[] = [
-    { prompt: "failed-one", status: "failed", error: "PRIVATE FAILURE ONE" },
-    { prompt: "failed-two", status: "failed", error: "PRIVATE FAILURE TWO" },
+    {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
+      prompt: "failed-one",
+      status: "failed",
+      error: "PRIVATE FAILURE ONE",
+    },
+    {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
+      prompt: "failed-two",
+      status: "failed",
+      error: "PRIVATE FAILURE TWO",
+    },
   ];
   const failedReview = aggregateReview(context, config, files, failedGoals);
   const failedSummary = buildRunSummary(context, failedReview, failedGoals);
@@ -324,6 +366,7 @@ test("labels partial and all-failed run summaries", () => {
 test("includes failed-goal snapshots and marks crashed accounting incomplete", () => {
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "provider failure",
       status: "failed",
       error: "provider failed",
@@ -341,6 +384,7 @@ test("includes failed-goal snapshots and marks crashed accounting incomplete", (
       },
     },
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "reader crash",
       status: "failed",
       error: "reader crashed",
@@ -375,9 +419,14 @@ test("includes failed-goal snapshots and marks crashed accounting incomplete", (
 test("keeps the collapsed token block within review and run-summary limits", () => {
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "many models",
       status: "completed",
-      submission: { summary: "clean", findings: [] },
+      submission: {
+        limitations: [],
+        summary: "clean",
+        findings: [],
+      },
       tokenUsage: {
         complete: true,
         models: Array.from({ length: 1_000 }, (_, index) => ({
@@ -401,13 +450,68 @@ test("keeps the collapsed token block within review and run-summary limits", () 
   assert.doesNotMatch(body, /<details open/iu);
 });
 
+test("limitation sections bound complete escaped entries and preserve check order", () => {
+  for (const limitations of [
+    Array.from({ length: 12 }, (_, index) => ({
+      paths: index === 0 ? ["<script>|line\nbreak.ts", "second.ts"] : [],
+      reason: `Note ${index}: private-token <details> & [link](https://example.test)`,
+    })),
+    Array.from({ length: 12 }, (_, index) => ({
+      paths: [],
+      reason: `${index} ${"界".repeat(990)}`,
+    })),
+    [{ paths: ["界".repeat(4000)], reason: "This whole entry exceeds the display budget." }],
+  ]) {
+    const goals = redactGoalResults(
+      ["completed", "incomplete"].map((status) => ({
+        prompt: "PRIVATE GOAL",
+        status: status as GoalResult["status"],
+        inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
+        submission: { summary: "PRIVATE SUMMARY", findings: [], limitations },
+      })),
+      ["private-token"],
+    );
+    const review = aggregateReview(context, config, files, goals);
+    assert.equal(review.partial, true);
+    assert.equal(review.event, "COMMENT");
+    for (const output of [
+      buildReviewBody(review, goals),
+      buildRunSummary(context, review, goals),
+    ]) {
+      const block = output.match(
+        /<details>\n<summary>📝 Review limitations[\s\S]*?<\/details>/u,
+      )?.[0];
+      assert.ok(block);
+      assert.ok(Buffer.byteLength(block, "utf8") <= 10_000);
+      assert.ok([...block.matchAll(/^\| [12] \|/gmu)].length <= 20);
+      assert.match(block, new RegExp(`Review limitations · ${limitations.length * 2}<`, "u"));
+      assert.match(block, /additional limitation\(s\) omitted; see the workflow logs/u);
+      assert.doesNotMatch(
+        output,
+        /private-token|<script>|<details open|PRIVATE GOAL|PRIVATE SUMMARY/iu,
+      );
+      assert.equal([...output.matchAll(/<details>/gu)].length, 3);
+      assert.equal([...output.matchAll(/<\/details>/gu)].length, 3);
+      assert.ok(output.indexOf("🔍 Review coverage") < output.indexOf("📝 Review limitations"));
+      assert.ok(output.indexOf("📝 Review limitations") < output.indexOf("📊 Token usage"));
+      if (limitations[0]?.paths[0]?.startsWith("<script>")) {
+        assert.match(block, /&lt;script&gt;&#124;line&#10;break\.ts<\/code><br><code>second\.ts/u);
+        assert.match(block, /4 additional limitation/u);
+        assert.ok(block.indexOf("| 1 |") < block.indexOf("| 2 |"));
+      }
+    }
+  }
+});
+
 test("caps run summaries by UTF-8 bytes without cutting a finding", () => {
   const goals: readonly GoalResult[] = Array.from({ length: 100 }, (_, index) => {
     const identifier = String(index).padStart(3, "0");
     return {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: `goal-${identifier}`,
       status: "completed",
       submission: {
+        limitations: [],
         summary: "large",
         findings: [
           {
@@ -447,9 +551,11 @@ test("caps the finding index when it alone exceeds the run-summary byte limit", 
   }));
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "large index",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "large index",
         findings: largeFiles.map((file, index) => {
           const identifier = String(index).padStart(4, "0");
@@ -479,9 +585,11 @@ test("caps the finding index when it alone exceeds the run-summary byte limit", 
 
 test("renders the maximum supported finding count with linear byte accounting", () => {
   const goals: readonly GoalResult[] = Array.from({ length: 50 }, (_, goalIndex) => ({
+    inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
     prompt: `goal-${goalIndex}`,
     status: "completed",
     submission: {
+      limitations: [],
       summary: "many findings",
       findings: Array.from({ length: 100 }, (_, findingIndex) => {
         const identifier = String(goalIndex * 100 + findingIndex).padStart(4, "0");
@@ -504,9 +612,11 @@ test("renders the maximum supported finding count with linear byte accounting", 
 
 test("retains every non-inline finding in the run summary", () => {
   const goals: readonly GoalResult[] = Array.from({ length: 9 }, (_, index) => ({
+    inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
     prompt: `goal-${index}`,
     status: "completed",
     submission: {
+      limitations: [],
       summary: "large body finding",
       findings: [
         {
@@ -529,9 +639,11 @@ test("retains every non-inline finding in the run summary", () => {
 test("partial goals force a comment and remain actionable", () => {
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "PRIVATE COMPLETED GOAL",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "PRIVATE PARTIAL SUMMARY",
         findings: [
           {
@@ -542,7 +654,12 @@ test("partial goals force a comment and remain actionable", () => {
         ],
       },
     },
-    { prompt: "PRIVATE FAILED GOAL", status: "failed", error: "PRIVATE FAILURE ERROR" },
+    {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
+      prompt: "PRIVATE FAILED GOAL",
+      status: "failed",
+      error: "PRIVATE FAILURE ERROR",
+    },
   ];
   const review = aggregateReview(context, config, files, goals);
   const body = buildReviewBody(review, goals);
@@ -575,14 +692,181 @@ test("binary changed-file metadata does not block an otherwise qualified approva
     ],
     [
       {
+        inspection: { observedPaths: ["assets/image.png"], missingPaths: [] },
         prompt: "correctness",
         status: "completed",
-        submission: { summary: "No text findings.", findings: [] },
+        submission: {
+          limitations: [],
+          summary: "No text findings.",
+          findings: [],
+        },
       },
     ],
   );
   assert.equal(review.partial, false);
   assert.equal(review.event, "APPROVE");
+});
+
+test("coverage distinguishes unavailable tracking, lower bounds, and changes without lines", () => {
+  const changed = files[0];
+  assert.ok(changed);
+  const manifest = [{ ...changed, additions: 2001, changes: 2001 }];
+  const tracked: GoalResult = {
+    prompt: "tracked",
+    status: "incomplete",
+    inspection: {
+      observedPaths: [],
+      missingPaths: [changed.path],
+      lineCoverage: [{ path: changed.path, addedLines: [[1, 2001]], deletedLines: [] }],
+    },
+  };
+  const untracked: GoalResult = { prompt: "untracked", status: "failed" };
+  const review = aggregateReview(context, config, manifest, [tracked, untracked]);
+  assert.equal(review.coverage.linesRead, 2000);
+  assert.match(
+    buildReviewBody(review, [tracked, untracked]),
+    /Review coverage · at least 99\.9% of total changes/u,
+  );
+  const unknown = aggregateReview(context, config, manifest, [untracked]);
+  assert.match(
+    buildReviewBody(unknown, [untracked]),
+    /Review coverage · N\/A \(tracking unavailable\)/u,
+  );
+  assert.equal(unknown.coverage.linesRead, 0);
+  const metadata = [{ ...changed, additions: 0, changes: 0 }];
+  const empty: GoalResult = {
+    ...tracked,
+    inspection: { observedPaths: [], missingPaths: [], lineCoverage: [] },
+  };
+  const noLines = aggregateReview(context, config, metadata, [empty, empty]);
+  assert.match(buildReviewBody(noLines, [empty, empty]), /N\/A \(no countable changed lines\)/u);
+  assert.match(
+    buildReviewBody(noLines, [empty, empty]),
+    /src\/change\.ts<\/code> \| 0 \| 0 \| N\/A/u,
+  );
+  const noFiles = aggregateReview(context, config, [], [empty, empty]);
+  assert.match(buildReviewBody(noFiles, [empty, empty]), /no countable changed lines/u);
+});
+
+test("coverage retains raw identities through redaction collisions without publishing secrets", () => {
+  const changed = files[0];
+  assert.ok(changed);
+  const secrets = ["private-one", "private-two"];
+  const manifest = secrets.map((secret, index) => ({
+    ...changed,
+    path: `${secret}.ts`,
+    changes: index + 1,
+  }));
+  const goal: GoalResult = {
+    prompt: "private profile",
+    status: "completed",
+    submission: { summary: "done", findings: [], limitations: [] },
+    inspection: {
+      observedPaths: manifest.map((file) => file.path),
+      missingPaths: [],
+      lineCoverage: manifest.map((file) => ({
+        path: file.path,
+        addedLines: [[1, file.changes + 1]],
+        deletedLines: [],
+      })),
+    },
+  };
+  const redacted = redactGoalResults([goal], secrets);
+  const review = aggregateReview(
+    context,
+    { ...config, reviewPrompts: [{ prompt: "coverage", files: [] }] },
+    manifest,
+    redacted,
+    {
+      coverageGoals: [goal],
+      coverageDisplayPath: (path) => redact(path, secrets),
+    },
+  );
+  assert.deepEqual(
+    review.coverage.files.map(({ path, linesRead }) => ({ path, linesRead })),
+    [
+      { path: "[REDACTED].ts", linesRead: 1 },
+      { path: "[REDACTED].ts", linesRead: 2 },
+    ],
+  );
+  assert.equal(redacted[0]?.inspection?.lineCoverage?.[0]?.path, "[REDACTED].ts");
+  assert.equal(goal.inspection?.lineCoverage?.[0]?.path, "private-one.ts");
+  assert.doesNotMatch(
+    JSON.stringify({ review, redacted, body: buildReviewBody(review, redacted) }),
+    /private-one|private-two/u,
+  );
+});
+
+test("coverage bounds escaped UTF-8 rows and keeps complete totals and accounting blocks", () => {
+  const changed = files[0];
+  assert.ok(changed);
+  const manifest = Array.from({ length: 3000 }, (_, index) => ({
+    ...changed,
+    path: index === 0 ? "<script>|line\nbreak.ts" : `${index}-${"界".repeat(1000)}.ts`,
+    changes: 1,
+  }));
+  const goal: GoalResult = {
+    prompt: "large",
+    status: "completed",
+    submission: { summary: "done", findings: [], limitations: [] },
+    inspection: {
+      observedPaths: manifest.map((file) => file.path),
+      missingPaths: [],
+      lineCoverage: manifest.map((file) => ({
+        path: file.path,
+        addedLines: [[1, 2]],
+        deletedLines: [],
+      })),
+    },
+  };
+  const review = aggregateReview(context, config, manifest, [goal, goal]);
+  const block = buildCoverageDetails(review.coverage);
+  assert.ok(Buffer.byteLength(block, "utf8") <= 20_000);
+  assert.match(block, /additional file row\(s\) omitted/u);
+  assert.match(block, /\*\*Total\*\* \| \*\*3,000\*\* \| \*\*3,000\*\*/u);
+  assert.match(block, /&lt;script&gt;&#124;line&#10;break\.ts/u);
+  assert.doesNotMatch(block, /<script>|line\nbreak/iu);
+  assert.ok(block.endsWith("</details>"));
+  for (const output of [
+    buildReviewBody(review, [goal, goal]),
+    buildRunSummary(context, review, [goal, goal]),
+  ]) {
+    assert.equal([...output.matchAll(/<details>/gu)].length, 2);
+    assert.equal([...output.matchAll(/<\/details>/gu)].length, 2);
+    assert.ok(output.indexOf("🔍 Review coverage") < output.indexOf("📊 Token usage"));
+    assert.ok(output.length <= 60_000);
+  }
+  const limited: GoalResult = {
+    ...goal,
+    submission: {
+      summary: "done",
+      findings: [],
+      limitations: Array.from({ length: 30 }, () => ({ paths: [], reason: "界".repeat(990) })),
+    },
+    tokenUsage: {
+      complete: true,
+      models: Array.from({ length: 1000 }, (_, index) => ({
+        model: `${index}-${"界".repeat(1000)}`,
+        inputTokens: 1,
+        outputTokens: 1,
+        cacheReadInputTokens: 1,
+        cacheCreationInputTokens: 0,
+      })),
+    },
+  };
+  const combined = aggregateReview(context, config, manifest, [limited, limited]);
+  for (const output of [
+    buildReviewBody(combined, [limited, limited]),
+    buildRunSummary(context, combined, [limited, limited]),
+  ]) {
+    assert.equal([...output.matchAll(/<details>/gu)].length, 3);
+    assert.equal([...output.matchAll(/<\/details>/gu)].length, 3);
+    assert.ok(output.length <= 60_000);
+    assert.ok(Buffer.byteLength(output, "utf8") <= 1_000_000);
+    assert.doesNotMatch(output, /Review body truncated/u);
+    assert.match(output, /additional limitation/u);
+    assert.match(output, /additional model rows omitted/u);
+  }
 });
 
 test("bounds oversized inline prose while preserving a generated AI prompt", () => {
@@ -623,4 +907,63 @@ test("rejects an AI prompt that cannot fit in an inline comment", () => {
       }),
     /AI prompt exceeds GitHub's review comment capacity/u,
   );
+});
+
+test("Claude fingerprints stay unchanged while Codex execution distinguishes reviews", () => {
+  const existing = reviewMarker(context, config);
+  assert.equal(reviewMarker(context, { ...config, executor: "claude" }), existing);
+  const codex = { ...config, executor: "codex" as const };
+  assert.notEqual(reviewMarker(context, codex), existing);
+});
+
+test("submission and aggregation enforce the same added-line boundaries", () => {
+  const baseFile = files[0];
+  assert.ok(baseFile);
+  const changed = {
+    ...baseFile,
+    path: "new.ts",
+    previousPath: "old.ts",
+    status: "renamed",
+    addedLines: new Set(Array.from({ length: 1_001 }, (_, index) => index + 1)),
+  };
+  const deletion = {
+    ...changed,
+    path: "deleted.ts",
+    status: "removed",
+    addedLines: new Set<number>(),
+  };
+  const sparse = { ...changed, path: "sparse.ts", addedLines: new Set([1, 3]) };
+  const changedFiles = [changed, deletion, sparse];
+  const cases = [
+    { location: {}, valid: false },
+    { location: { path: "new.ts" }, valid: false },
+    { location: { path: "unknown.ts", line: 1 }, valid: false },
+    { location: { path: "old.ts", line: 1 }, valid: false },
+    { location: { path: "deleted.ts", line: 1 }, valid: false },
+    { location: { path: "sparse.ts", line: 1, endLine: 3 }, valid: false },
+    { location: { path: "new.ts", line: 2, endLine: 1 }, valid: false },
+    { location: { path: "new.ts", line: 1, endLine: 1_000 }, valid: true },
+    { location: { path: "new.ts", line: 1, endLine: 1_001 }, valid: false },
+    { location: { path: "new.ts", line: 1_001 }, valid: true },
+  ];
+  for (const { location, valid } of cases) {
+    const finding = {
+      title: "Check range",
+      severity: "HIGH" as const,
+      body: "Verify this range.",
+      ...location,
+    };
+    const submission = { summary: "checked", findings: [finding], limitations: [] };
+    assert.equal(invalidInteractiveFindingLocations(submission, changedFiles).length === 0, valid);
+    const review = aggregateReview(context, config, changedFiles, [
+      {
+        prompt: "location",
+        status: "completed",
+        inspection: { observedPaths: changedFiles.map((file) => file.path), missingPaths: [] },
+        submission,
+      },
+    ]);
+    assert.equal(review.findings[0]?.locationVerified, valid);
+    assert.equal(review.inlineFindings.length, valid ? 1 : 0);
+  }
 });

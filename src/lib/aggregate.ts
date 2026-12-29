@@ -1,11 +1,17 @@
+import { validAddedLineLocation as verifyLocation } from "./git-changed-files.js";
+import { incompleteGoalDetails } from "./review-status.js";
+import * as withheldSummary from "./verification-summary.js";
 import { createHash } from "node:crypto";
-
+import { escapeHtmlText, escapeMarkdownText } from "./redaction.js";
+import { aggregateCoverage, buildCoverageDetails } from "./review-coverage.js";
 import type {
   AggregatedFinding,
   AggregatedModelUsage,
   AggregatedReview,
   AggregatedTokenUsage,
   ChangedFile,
+  DiscoveryResult,
+  GoalTokenUsage,
   GoalResult,
   HttpMcpServer,
   ModelPricingConfig,
@@ -14,18 +20,19 @@ import type {
   ReviewConfig,
   ReviewFinding,
   ReviewModelUsage,
+  ReviewVerificationOutcome,
   Severity,
   TokenCounts,
 } from "./types.js";
 import type { ContextFileIdentityByGoal } from "./context-files.js";
 import { markdownFenceLength, MAX_INLINE_REVIEW_COMMENT_LENGTH } from "./types.js";
-
 const MAX_REVIEW_BODY_LENGTH = 60_000;
 const MAX_MERGED_FINDING_BODY_LENGTH = 16_000;
-const MAX_FINDING_RANGE_LENGTH = 1_000;
 const MAX_INLINE_COMMENTS = 25;
 const MAX_RUN_SUMMARY_BYTES = 1_000_000;
 const MAX_TOKEN_USAGE_DETAILS_LENGTH = 20_000;
+const MAX_LIMITATION_DETAILS_BYTES = 10_000;
+const MAX_DISPLAY_LIMITATIONS = 20;
 const MAX_DISPLAY_MODEL_LENGTH = 500;
 const MERGED_FINDING_TRUNCATION_NOTICE = "> Additional duplicate evidence omitted after 16 KB.";
 const SEVERITY_ORDER: Record<Severity, number> = {
@@ -41,9 +48,16 @@ const SEVERITY_ICON: Record<Severity, string> = {
   MODERATE: "🟠",
   LOW: "🟡",
 };
-
 const EMPTY_CONVERSATION_DIGEST = createHash("sha256").update("[]").digest("hex");
-
+interface AggregateReviewOptions {
+  readonly conversationDigest?: string;
+  readonly contextFiles?: ContextFileIdentityByGoal;
+  readonly briefingDigest?: string;
+  readonly coverageGoals?: readonly GoalResult[];
+  readonly coverageDisplayPath?: (path: string) => string;
+  readonly discovery?: DiscoveryResult;
+  readonly verification?: ReviewVerificationOutcome;
+}
 function normalizeText(value: string): string {
   return value
     .toLowerCase()
@@ -51,11 +65,9 @@ function normalizeText(value: string): string {
     .trim()
     .replace(/\s+/g, " ");
 }
-
 function hasNonAscii(value: string): boolean {
   return Array.from(value).some((character) => (character.codePointAt(0) ?? 0) > 0x7f);
 }
-
 function tokenSet(value: string): ReadonlySet<string> {
   return new Set(
     normalizeText(value)
@@ -63,7 +75,6 @@ function tokenSet(value: string): ReadonlySet<string> {
       .filter((token) => token.length > 2 || hasNonAscii(token)),
   );
 }
-
 function overlap(left: string, right: string): number {
   const a = tokenSet(left);
   const b = tokenSet(right);
@@ -72,7 +83,6 @@ function overlap(left: string, right: string): number {
   for (const token of a) if (b.has(token)) intersection += 1;
   return intersection / (a.size + b.size - intersection);
 }
-
 function stableMcpShape(servers: Readonly<Record<string, HttpMcpServer>>): unknown {
   return Object.fromEntries(
     Object.entries(servers)
@@ -101,7 +111,6 @@ function stableMcpShape(servers: Readonly<Record<string, HttpMcpServer>>): unkno
       ]),
   );
 }
-
 function stableModelPricing(pricing: ModelPricingConfig | undefined): unknown {
   if (pricing === undefined) return undefined;
   return {
@@ -121,7 +130,6 @@ function stableModelPricing(pricing: ModelPricingConfig | undefined): unknown {
     ),
   };
 }
-
 export function reviewMarker(
   context: PullRequestContext,
   config: ReviewConfig,
@@ -133,12 +141,15 @@ export function reviewMarker(
     [...files].sort((left, right) => left.path.localeCompare(right.path)),
   );
   const fingerprint = JSON.stringify({
+    ...(config.executor !== "codex" ? {} : { executor: "codex" }),
     baseSha: context.baseSha,
     model: config.model,
     ...(config.effort === undefined ? {} : { effort: config.effort }),
     ...(config.systemPrompt === undefined ? {} : { systemPrompt: config.systemPrompt }),
     aiBaseUrl: config.aiBaseUrl,
     prompts: config.reviewPrompts.map((goal) => goal.prompt),
+    ...(config.reviewPrompts.length > 1 ? { sharedDiscovery: 1 } : {}),
+    ...(config.verifyFindings === true ? { verifyFindings: 1 } : {}),
     ...(stableContextFiles.some((files) => files.length > 0)
       ? { contextFiles: stableContextFiles }
       : {}),
@@ -154,7 +165,6 @@ export function reviewMarker(
   const digest = createHash("sha256").update(fingerprint).digest("hex");
   return `<!-- ai-pr-reviewer:v3:${context.headSha}:${digest} -->`;
 }
-
 function emptyTokenCounts(): TokenCounts {
   return {
     inputTokens: 0,
@@ -193,12 +203,12 @@ function configuredRates(
 }
 
 function aggregateTokenUsage(
-  goals: readonly GoalResult[],
+  snapshots: readonly (GoalTokenUsage | undefined)[],
   pricing: ModelPricingConfig | undefined,
 ): AggregatedTokenUsage {
   const modelsByKey = new Map<string, ReviewModelUsage>();
-  for (const goal of goals) {
-    for (const usage of goal.tokenUsage?.models ?? []) {
+  for (const snapshot of snapshots) {
+    for (const usage of snapshot?.models ?? []) {
       const key = modelUsageKey(usage);
       const existing = modelsByKey.get(key);
       modelsByKey.set(
@@ -235,7 +245,8 @@ function aggregateTokenUsage(
       return { ...usage, pricingModel: configured.model, pricing: configured.rates };
     });
 
-  const complete = goals.length > 0 && goals.every((goal) => goal.tokenUsage?.complete === true);
+  const complete =
+    snapshots.length > 0 && snapshots.every((snapshot) => snapshot?.complete === true);
   return {
     models,
     totals,
@@ -244,24 +255,26 @@ function aggregateTokenUsage(
   };
 }
 
-function changedFileFor(
-  path: string | undefined,
+function missingReviewCoverage(
   files: readonly ChangedFile[],
-): ChangedFile | undefined {
-  if (!path) return undefined;
-  return files.find((file) => file.path === path);
-}
-
-function verifyLocation(finding: ReviewFinding, files: readonly ChangedFile[]): boolean {
-  if (finding.path === undefined || finding.line === undefined) return false;
-  const file = changedFileFor(finding.path, files);
-  if (!file || file.addedLines.size === 0) return false;
-  const endLine = finding.endLine ?? finding.line;
-  if (endLine < finding.line || endLine - finding.line + 1 > MAX_FINDING_RANGE_LENGTH) return false;
-  for (let line = finding.line; line <= endLine; line += 1) {
-    if (!file.addedLines.has(line)) return false;
-  }
-  return true;
+  goals: readonly GoalResult[],
+): readonly string[] {
+  const required = [
+    ...new Set(
+      files.flatMap((file) => [
+        file.path,
+        ...(file.previousPath === undefined ? [] : [file.previousPath]),
+      ]),
+    ),
+  ];
+  return required.filter((path) =>
+    goals.some(
+      (goal) =>
+        goal.inspection === undefined ||
+        !goal.inspection.observedPaths.includes(path) ||
+        goal.inspection.missingPaths.includes(path),
+    ),
+  );
 }
 
 function normalizeFinding(
@@ -269,6 +282,16 @@ function normalizeFinding(
   goalIndex: number,
   files: readonly ChangedFile[],
 ): AggregatedFinding {
+  finding = {
+    title: finding.title,
+    severity: finding.severity,
+    body: finding.body,
+    ...(finding.agentPrompt === undefined ? {} : { agentPrompt: finding.agentPrompt }),
+    ...(finding.path === undefined ? {} : { path: finding.path }),
+    ...(finding.line === undefined ? {} : { line: finding.line }),
+    ...(finding.endLine === undefined ? {} : { endLine: finding.endLine }),
+    ...(finding.confidence === undefined ? {} : { confidence: finding.confidence }),
+  };
   const locationVerified = verifyLocation(finding, files);
   if (locationVerified) return { ...finding, goals: [goalIndex], locationVerified: true };
   const claimedLocation =
@@ -457,16 +480,24 @@ export function aggregateReview(
   config: ReviewConfig,
   files: readonly ChangedFile[],
   goals: readonly GoalResult[],
-  conversationDigest = EMPTY_CONVERSATION_DIGEST,
-  contextFiles: ContextFileIdentityByGoal = config.reviewPrompts.map(() => []),
-  briefingDigest = "",
+  options: AggregateReviewOptions = {},
 ): AggregatedReview {
-  const marker = reviewMarker(context, config, conversationDigest, contextFiles, briefingDigest);
+  const marker = reviewMarker(
+    context,
+    config,
+    options.conversationDigest ?? EMPTY_CONVERSATION_DIGEST,
+    options.contextFiles ?? config.reviewPrompts.map(() => []),
+    options.briefingDigest ?? "",
+  );
   const normalized = goals.flatMap(
     (goal, index) =>
       goal.submission?.findings.map((finding) => normalizeFinding(finding, index, files)) ?? [],
   );
-  const findings = [...mergeFindings(normalized)].sort(findingSort);
+  const withheld = options.verification?.withheld ?? [];
+  const withheldKeys = new Set(withheld.map(withheldSummary.withheldFindingKey));
+  const findings = [...mergeFindings(normalized)]
+    .filter((finding) => !withheldKeys.has(withheldSummary.withheldFindingKey(finding)))
+    .sort(findingSort);
   const inlineFindings = config.interactWithPullRequest
     ? findings.filter((finding) => finding.locationVerified).slice(0, MAX_INLINE_COMMENTS)
     : [];
@@ -474,13 +505,23 @@ export function aggregateReview(
   const omittedFindings = config.interactWithPullRequest
     ? findings.filter((finding) => !inlineKeys.has(finding))
     : [];
-  const partial = goals.some((goal) => goal.status === "failed");
+  const coverageGoals = options.coverageGoals ?? goals;
+  const partial =
+    options.discovery?.status === "failed" ||
+    goals.length === 0 ||
+    goals.some((goal) => goal.status !== "completed" || goal.submission === undefined) ||
+    coverageGoals.length !== goals.length ||
+    coverageGoals.some((goal) => goal.inspection === undefined) ||
+    missingReviewCoverage(files, coverageGoals).length > 0;
   const allGoalsFailed = goals.length > 0 && goals.every((goal) => goal.status === "failed");
-  const hasBlockingFinding = findings.some(
+  const hasBlockingFinding = [...findings, ...withheld].some(
     (finding) => SEVERITY_ORDER[finding.severity] >= SEVERITY_ORDER.MODERATE,
   );
   const event = config.autoApprove && !partial && !hasBlockingFinding ? "APPROVE" : "COMMENT";
   const publishedFindings = config.interactWithPullRequest ? inlineFindings : findings;
+  const usage = goals.map((goal) => goal.tokenUsage);
+  if (options.discovery !== undefined) usage.push(options.discovery.tokenUsage);
+  usage.push(...(options.verification?.tokenUsage ?? []));
   const summary =
     publishedFindings.length === 0
       ? "No actionable issues found."
@@ -494,7 +535,14 @@ export function aggregateReview(
     event,
     partial,
     allGoalsFailed,
-    tokenUsage: aggregateTokenUsage(goals, config.modelPricing),
+    tokenUsage: aggregateTokenUsage(usage, config.modelPricing),
+    coverage: aggregateCoverage(
+      files,
+      coverageGoals,
+      config.reviewPrompts.length,
+      options.coverageDisplayPath ?? ((path) => path),
+    ),
+    ...(withheld.length === 0 ? {} : { withheldFindings: withheld }),
   };
 }
 
@@ -517,19 +565,6 @@ function totalTokens(counts: TokenCounts): number {
     counts.cacheReadInputTokens +
     counts.cacheCreationInputTokens
   );
-}
-
-function escapeHtmlText(value: string): string {
-  return value
-    .replace(/&/gu, "&amp;")
-    .replace(/</gu, "&lt;")
-    .replace(/>/gu, "&gt;")
-    .replace(/\r/gu, "&#13;")
-    .replace(/\n/gu, "&#10;");
-}
-
-function escapeMarkdownText(value: string): string {
-  return escapeHtmlText(value.replace(/[-\\`*_[\]{}()#+.!|]/gu, "\\$&"));
 }
 
 function modelCode(value: string): string {
@@ -622,7 +657,7 @@ function accountingCallout(usage: AggregatedTokenUsage, hasUnpricedModels: boole
   return [
     `> ${accounting}`,
     ...(lowerBound === undefined ? [] : [lowerBound]),
-    "> ℹ️ Claude Agent SDK model usage only; external MCP service usage is excluded.",
+    "> ℹ️ Model session usage, including shared discovery; external MCP service usage is excluded.",
   ];
 }
 
@@ -674,24 +709,72 @@ function buildTokenUsageDetails(usage: AggregatedTokenUsage): string {
   return rendered;
 }
 
+function buildLimitationDetails(goals: readonly GoalResult[]): string {
+  const limitations = goals.flatMap((goal, index) =>
+    (goal.submission?.limitations ?? []).map((limitation) => ({ check: index + 1, limitation })),
+  );
+  if (limitations.length === 0) return "";
+  const render = (rows: readonly string[]) => {
+    const omitted = limitations.length - rows.length;
+    return [
+      "<details>",
+      `<summary>📝 Review limitations · ${limitations.length}</summary>`,
+      "",
+      "| Check | Applies to | Limitation |",
+      "|:--|:--|:--|",
+      ...rows,
+      ...(omitted === 0
+        ? []
+        : [
+            "",
+            `> ${omitted} additional limitation(s) omitted; see the workflow logs for full details.`,
+          ]),
+      "",
+      "</details>",
+    ].join("\n");
+  };
+  const rows: string[] = [];
+  for (const { check, limitation } of limitations.slice(0, MAX_DISPLAY_LIMITATIONS)) {
+    const paths =
+      limitation.paths.length === 0
+        ? "Whole check"
+        : limitation.paths
+            .map((path) => `<code>${escapeHtmlText(path).replace(/\|/gu, "&#124;")}</code>`)
+            .join("<br>");
+    const row = `| ${check} | ${paths} | ${escapeMarkdownText(limitation.reason)} |`;
+    if (Buffer.byteLength(render([...rows, row]), "utf8") > MAX_LIMITATION_DETAILS_BYTES) break;
+    rows.push(row);
+  }
+  return render(rows);
+}
+
 export function buildReviewBody(review: AggregatedReview, goals: readonly GoalResult[]): string {
   const completed = goals.filter((goal) => goal.status === "completed").length;
-  const tokenUsage = buildTokenUsageDetails(review.tokenUsage);
+  const details = [
+    buildCoverageDetails(review.coverage),
+    buildLimitationDetails(goals),
+    withheldSummary.verificationBodyLine(review.withheldFindings),
+    buildTokenUsageDetails(review.tokenUsage),
+  ]
+    .filter((section) => section.length > 0)
+    .join("\n\n");
   if (!review.partial && review.findings.length === 0)
-    return [review.marker, "## ✨ Good job!", "", review.summary, "", tokenUsage].join("\n");
+    return [review.marker, "## ✨ Good job!", "", review.summary, "", details].join("\n");
 
   const sections = review.partial
     ? [
         "## ⚠️ Review incomplete",
         "",
-        `${completed} of ${goals.length} checks completed. Findings may not cover the full change. Rerun the workflow.`,
+        `${completed} of ${goals.length} checks completed. Findings may not cover the full change. See the reasons below before rerunning the workflow.`,
+        "",
+        incompleteGoalDetails(goals),
       ]
     : [review.marker, "## 🔎 AI review"];
 
   if (review.findings.length > 0) {
     sections.push("", review.summary, "", findingDestination(review));
   }
-  sections.push("", tokenUsage);
+  sections.push("", details);
   const body = sections.join("\n");
   if (body.length <= MAX_REVIEW_BODY_LENGTH) return body;
   return `${body.slice(0, MAX_REVIEW_BODY_LENGTH - 120)}\n\n> Review body truncated at 60 KB; see inline comments for the highest-severity findings.`;
@@ -731,6 +814,7 @@ export function buildRunSummary(
 ): string {
   const completed = goals.filter((goal) => goal.status === "completed").length;
   const tokenUsage = buildTokenUsageDetails(review.tokenUsage);
+  const limitations = buildLimitationDetails(goals);
   const lines = [
     runSummaryHeading(review),
     "",
@@ -747,8 +831,37 @@ export function buildRunSummary(
           ? "No actionable issues found."
           : findingSummary(review.findings),
     "",
+    buildCoverageDetails(review.coverage),
+    "",
+    ...(limitations.length === 0 ? [] : [limitations, ""]),
     tokenUsage,
   ];
+  if (review.partial) {
+    lines.push("", incompleteGoalDetails(goals));
+    const incompleteCoverage = new Map<string, string>();
+    for (const goal of goals) {
+      for (const path of goal.inspection?.missingPaths ?? [])
+        incompleteCoverage.set(path, "The changed code was not fully delivered to this goal.");
+    }
+    if (incompleteCoverage.size > 0) {
+      const shown = [...incompleteCoverage].slice(0, 20);
+      lines.push(
+        "",
+        "### Incomplete investigation",
+        "",
+        "Required evidence gathering could not finish for these changed paths:",
+        ...shown.map(
+          ([path, rationale]) =>
+            `- <code>${escapeHtmlText(path)}</code>: ${escapeMarkdownText(rationale)}`,
+        ),
+        ...(incompleteCoverage.size > shown.length
+          ? [`- ${incompleteCoverage.size - shown.length} additional path(s) omitted.`]
+          : []),
+      );
+    }
+  }
+  if (review.withheldFindings)
+    lines.push("", withheldSummary.withheldFindingsDetails(review.withheldFindings));
   if (review.findings.length === 0) return lines.join("\n");
 
   if (review.omittedFindings.length > 0) {

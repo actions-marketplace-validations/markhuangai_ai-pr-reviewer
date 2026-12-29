@@ -63,13 +63,20 @@ test("correlates action phases and cleanup outcomes in diagnostics", async (t) =
       createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
       readFiles: () => Promise.resolve([]),
       runGoals: () =>
-        Promise.resolve([
-          {
-            prompt: "correctness",
-            status: "completed",
-            submission: { summary: "clean", findings: [] },
-          },
-        ]),
+        Promise.resolve({
+          goals: [
+            {
+              inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+              prompt: "correctness",
+              status: "completed",
+              submission: {
+                limitations: [],
+                summary: "clean",
+                findings: [],
+              },
+            },
+          ],
+        }),
       writeSummary: () => Promise.resolve(),
     },
     new AbortController(),
@@ -143,7 +150,8 @@ test("redacts generated AI prompts without dropping them", () => {
   const [goal, failedGoal] = indexInternals.redactGoals(
     [
       {
-        prompt: "security",
+        inspection: { observedPaths: ["review.txt"], missingPaths: [...["private-token/path"]] },
+        prompt: "private-token security",
         status: "completed",
         tokenUsage: {
           complete: true,
@@ -159,6 +167,9 @@ test("redacts generated AI prompts without dropping them", () => {
           ],
         },
         submission: {
+          limitations: [
+            { paths: ["private-token/path"], reason: "private-token investigation did not finish" },
+          ],
           summary: "finding",
           findings: [
             {
@@ -182,6 +193,7 @@ test("redacts generated AI prompts without dropping them", () => {
         },
       },
       {
+        inspection: { observedPaths: ["review.txt"], missingPaths: [] },
         prompt: "failure",
         status: "failed",
         error: "private-token failed",
@@ -203,6 +215,10 @@ test("redacts generated AI prompts without dropping them", () => {
   );
 
   assert.equal(goal?.submission?.findings[0]?.body, "The value [REDACTED] is exposed.");
+  assert.equal(goal?.prompt, "[REDACTED] security");
+  assert.equal(goal?.submission?.limitations[0]?.paths[0], "[REDACTED]/path");
+  assert.equal(goal?.submission?.limitations[0]?.reason, "[REDACTED] investigation did not finish");
+  assert.deepEqual(goal?.inspection?.missingPaths, ["[REDACTED]/path"]);
   assert.equal(goal?.tokenUsage?.models[0]?.model, "provider-[REDACTED]");
   assert.equal(goal?.tokenUsage?.models[0]?.canonicalModel, "[REDACTED]-canonical");
   assert.equal(
@@ -218,41 +234,101 @@ test("redacts generated AI prompts without dropping them", () => {
   assert.equal(failedGoal?.submission, undefined);
 });
 
-test("workspace validation rejects ignored content", async (t) => {
-  const workspace = await mkdtemp(join(tmpdir(), "ai-pr-reviewer-workspace-"));
-  t.after(() => rm(workspace, { force: true, recursive: true }));
-  await execFileAsync("git", ["init", "--quiet"], { cwd: workspace });
-  await writeFile(join(workspace, ".gitignore"), ".env\n");
-  await writeFile(join(workspace, "tracked.txt"), "tracked\n");
-  await execFileAsync("git", ["add", ".gitignore", "tracked.txt"], { cwd: workspace });
-  await execFileAsync(
-    "git",
-    [
-      "-c",
-      "user.name=Test User",
-      "-c",
-      "user.email=test@example.test",
-      "commit",
-      "--quiet",
-      "--message=initial",
-    ],
-    { cwd: workspace },
+test("preserves diagnostic totals when supported opaque secrets redact category keys alike", () => {
+  const collisionConfig = readReviewConfig(
+    actionReader({
+      "ai-secret": "schema",
+      "mcp-servers": JSON.stringify({
+        memory: {
+          type: "http",
+          url: "https://example.test/mcp",
+          headers: { "X-Token": "coverage" },
+        },
+      }),
+    }),
   );
-  const { stdout } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: workspace });
-  const context: PullRequestContext = {
-    repository: "owner/repository",
-    owner: "owner",
-    name: "repository",
-    number: 1,
-    headSha: stdout.trim(),
-    baseSha: "base",
-    baseRef: "main",
-    title: "Change",
-    htmlUrl: "https://github.com/owner/repository/pull/1",
+  const original: GoalResult = {
+    prompt: "check",
+    status: "failed",
+    diagnostics: {
+      submissionAttempts: 6,
+      repairAttempts: 5,
+      evidenceReferences: 1,
+      termination: "schema",
+      rejectionCounts: { schema: 2, coverage: 3, location: 1 },
+    },
   };
+  const [redacted] = indexInternals.redactGoals(
+    [original],
+    indexInternals.reviewSecrets(collisionConfig),
+  );
+  assert.deepEqual(redacted?.diagnostics?.rejectionCounts, { "[REDACTED]": 5, location: 1 });
+  assert.equal(redacted?.diagnostics?.submissionAttempts, 6);
+  assert.equal(redacted?.diagnostics?.termination, "[REDACTED]");
+  assert.deepEqual(original.diagnostics?.rejectionCounts, { schema: 2, coverage: 3, location: 1 });
+});
+
+test("keeps secret-bearing coverage paths for completeness without publishing them", async (t) => {
+  const { context, workspace } = await cleanWorkspace(t);
+  useWorkspace(t, workspace);
+  const changedPath = "src/test-ai-secret.ts";
+  const files = [
+    {
+      path: changedPath,
+      status: "modified" as const,
+      additions: 1,
+      deletions: 0,
+      changes: 1,
+      addedLines: new Set([1]),
+    },
+  ];
+  let summary = "";
+  let publishedGoals: readonly GoalResult[] = [];
+
+  const result = await runAction(actionReader({ "interact-with-pr": "false" }), [], {
+    createApi: () => emptyConversationApi("review-action") as unknown as GitHubApi,
+    readEventContext: () => Promise.resolve(context),
+    createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
+    readFiles: () => Promise.resolve(files),
+    runGoals: () =>
+      Promise.resolve({
+        goals: [
+          {
+            inspection: {
+              observedPaths: [...[changedPath]],
+              missingPaths: [],
+              lineCoverage: [{ path: changedPath, addedLines: [[1, 2]], deletedLines: [] }],
+            },
+            prompt: "correctness",
+            status: "completed" as const,
+            submission: {
+              limitations: [],
+              summary: "clean",
+              findings: [],
+            },
+          },
+        ],
+      }),
+    writeSummary: (summaryContext, review, goals) => {
+      summary = buildRunSummary(summaryContext, review, goals);
+      publishedGoals = goals;
+      return Promise.resolve();
+    },
+  });
+
+  const output = JSON.stringify({ review: result.review, summary, goals: publishedGoals });
+  assert.equal(result.review?.partial, false);
+  assert.equal(result.review.coverage.files[0]?.linesRead, 1);
+  assert.match(output, /\[REDACTED\]\.ts/u);
+  assert.doesNotMatch(output, /test-ai-secret/u);
+});
+
+test("workspace validation rejects ignored content", async (t) => {
+  const { context, workspace } = await cleanWorkspace(t);
 
   await indexInternals.assertWorkspace(context, workspace);
-  await writeFile(join(workspace, ".env"), "SECRET=ignored\n");
+  await mkdir(join(workspace, "build"), { recursive: true });
+  await writeFile(join(workspace, "build", "ignored.txt"), "ignored build output\n");
 
   await assert.rejects(
     indexInternals.assertWorkspace(context, workspace),
@@ -296,41 +372,18 @@ test("attempts workspace cleanup when context cleanup fails", async (t) => {
 test("summary-only URL reviews make GET requests and write one run summary", async (t) => {
   const workspace = await mkdtemp(join(tmpdir(), "ai-pr-reviewer-index-"));
   t.after(() => rm(workspace, { force: true, recursive: true }));
-  await execFileAsync("git", ["init", "--quiet", "--initial-branch=main"], { cwd: workspace });
-  await writeFile(join(workspace, "review.txt"), "base\n");
-  await execFileAsync("git", ["add", "review.txt"], { cwd: workspace });
-  await execFileAsync(
-    "git",
-    [
-      "-c",
-      "user.name=Test User",
-      "-c",
-      "user.email=test@example.test",
-      "commit",
-      "--quiet",
-      "--message=base",
-    ],
-    { cwd: workspace },
-  );
-  const { stdout: baseOutput } = await execFileAsync("git", ["rev-parse", "HEAD"], {
+  await execFileAsync("git", ["clone", "--quiet", "--shared", process.cwd(), workspace]);
+  const sourceHead = (
+    await execFileAsync("git", ["rev-parse", "HEAD"], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+    })
+  ).stdout.trim();
+  await execFileAsync("git", ["checkout", "--quiet", "--detach", sourceHead], { cwd: workspace });
+  const { stdout: baseOutput } = await execFileAsync("git", ["rev-parse", "HEAD^"], {
     cwd: workspace,
     encoding: "utf8",
   });
-  await writeFile(join(workspace, "review.txt"), "head\n");
-  await execFileAsync("git", ["add", "review.txt"], { cwd: workspace });
-  await execFileAsync(
-    "git",
-    [
-      "-c",
-      "user.name=Test User",
-      "-c",
-      "user.email=test@example.test",
-      "commit",
-      "--quiet",
-      "--message=head",
-    ],
-    { cwd: workspace },
-  );
   const { stdout: headOutput } = await execFileAsync("git", ["rev-parse", "HEAD"], {
     cwd: workspace,
     encoding: "utf8",
@@ -481,9 +534,11 @@ test("summary-only URL reviews make GET requests and write one run summary", asy
   };
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: ["review.txt"], missingPaths: [] },
       prompt: "correctness",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "one issue",
         findings: [
           {
@@ -505,6 +560,17 @@ test("summary-only URL reviews make GET requests and write one run summary", asy
   const result = await runAction({ get: (name) => values[name] ?? "" }, [], {
     createApi: (token) => new GitHubApi(token, localApiUrl, undefined, `${localApiUrl}/graphql`),
     readEventContext: () => Promise.resolve(undefined),
+    readFiles: () =>
+      Promise.resolve([
+        {
+          path: "review.txt",
+          status: "modified",
+          additions: 1,
+          deletions: 1,
+          changes: 2,
+          addedLines: new Set([1]),
+        },
+      ]),
     createWorkspace: (context, token) => {
       assert.equal(context.repository, "target/project");
       assert.equal(context.title, "External test-ai-secret");
@@ -555,7 +621,7 @@ test("summary-only URL reviews make GET requests and write one run summary", asy
       ]);
       assert.deepEqual(contextFiles, [[]]);
       assert.equal(cwd, workspace);
-      return Promise.resolve(goals);
+      return Promise.resolve({ goals: goals });
     },
     writeSummary: (context, review, completedGoals) => {
       summaryWrites += 1;
@@ -600,6 +666,185 @@ test("summary-only URL reviews make GET requests and write one run summary", asy
   );
 });
 
+test("denied optional issues warn once while summary and interactive reviews keep existing completeness rules", async (t) => {
+  const { context: originalContext, workspace } = await cleanWorkspace(t);
+  const context = { ...originalContext, body: "Fixes #12 and #13" };
+  useWorkspace(t, workspace);
+  const published: PullRequestReviewRequest[] = [];
+  const server = createServer((request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    if (request.url === "/graphql") {
+      const connection = { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } };
+      response.end(
+        JSON.stringify({
+          data: {
+            repository: {
+              pullRequest: {
+                reviews: connection,
+                reviewThreads: connection,
+              },
+            },
+          },
+        }),
+      );
+    } else if (request.url === "/user") {
+      response.end(JSON.stringify({ login: "review-owner" }));
+    } else if (request.url?.endsWith("/issues/12") || request.url?.endsWith("/issues/13")) {
+      response.statusCode = 403;
+      response.end(JSON.stringify({ message: "denied-body-secret test-token" }));
+    } else if (request.method === "POST" && request.url?.endsWith("/reviews")) {
+      let body = "";
+      request.on("data", (chunk: Buffer) => {
+        body += chunk.toString("utf8");
+      });
+      request.on("end", () => {
+        published.push(JSON.parse(body) as PullRequestReviewRequest);
+        response.end("{}");
+      });
+    } else if (request.url?.includes("/comments?") || request.url?.includes("/reviews?")) {
+      response.end("[]");
+    } else if (request.url?.endsWith("/pulls/9")) {
+      response.end(
+        JSON.stringify({
+          title: context.title,
+          body: "Fixes #12 and #13",
+          head: { sha: context.headSha },
+          base: { sha: context.baseSha, ref: context.baseRef },
+        }),
+      );
+    } else {
+      response.statusCode = 404;
+      response.end(JSON.stringify({ message: "Unexpected test route" }));
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(
+    () =>
+      new Promise<void>((resolve, reject) =>
+        server.close((error) => {
+          if (error) reject(error);
+          else resolve();
+        }),
+      ),
+  );
+  const address = server.address();
+  assert.ok(address !== null && typeof address === "object");
+  const apiUrl = `http://127.0.0.1:${address.port}`;
+  for (const interact of [false, true]) {
+    for (const incomplete of [false, true]) {
+      await t.test(
+        `${interact ? "interactive" : "summary"}, ${incomplete ? "incomplete" : "complete"}`,
+        async (scenario) => {
+          const output: string[] = [];
+          const diagnosticLines: string[] = [];
+          const diagnostics = new DiagnosticLogger({
+            component: "action",
+            write: (line) => diagnosticLines.push(line),
+          });
+          scenario.mock.method(process.stdout, "write", (chunk: string | Uint8Array) => {
+            output.push(chunk.toString());
+            return true;
+          });
+          published.length = 0;
+          let goalRuns = 0;
+          const summaries: string[] = [];
+          const pending = runAction(
+            actionReader({ "interact-with-pr": String(interact), "auto-approve": "true" }),
+            ["#12", "denied-body-secret"],
+            {
+              createApi: (token, signal, logger) =>
+                new GitHubApi(token, apiUrl, signal, `${apiUrl}/graphql`, logger),
+              readEventContext: () => Promise.resolve(context),
+              createWorkspace: () => Promise.reject(new Error("Unexpected temporary workspace")),
+              runGoals: (
+                _context,
+                _files,
+                _conversation,
+                _config,
+                _contextFiles,
+                _cwd,
+                _queryAgent,
+                _controller,
+                briefing,
+              ) => {
+                goalRuns += 1;
+                assert.deepEqual(briefing?.linkedIssues, []);
+                assert.deepEqual(briefing?.unavailableLinkedIssues, [
+                  { number: 12, status: 403 },
+                  { number: 13, status: 403 },
+                ]);
+                return Promise.resolve({
+                  goals: [
+                    {
+                      prompt: "correctness",
+                      status: incomplete ? "incomplete" : "completed",
+                      inspection: { observedPaths: [], missingPaths: [] },
+                      submission: {
+                        summary: "Reviewed code",
+                        findings: [],
+                        limitations: [
+                          { paths: [], reason: "Optional service verification is unavailable." },
+                        ],
+                      },
+                    },
+                  ],
+                });
+              },
+              writeSummary: (summaryContext, review, goals) => {
+                summaries.push(buildRunSummary(summaryContext, review, goals));
+                return Promise.resolve();
+              },
+            },
+            new AbortController(),
+            diagnostics,
+          );
+          if (incomplete) {
+            await assert.rejects(pending, /partial result/u);
+          } else {
+            const result = await pending;
+            assert.equal(result.skipped, false);
+            assert.equal(result.review?.partial, false);
+            assert.equal(result.review?.allGoalsFailed, false);
+          }
+          assert.equal(goalRuns, 1);
+          assert.equal(summaries.length, 1);
+          assert.match(summaries[0] ?? "", /📝 Review limitations · 1/u);
+          assert.match(summaries[0] ?? "", /Optional service verification is unavailable/u);
+          assert.match(
+            summaries[0] ?? "",
+            incomplete ? /Result: incomplete/u : /Result: complete/u,
+          );
+          if (interact) {
+            assert.match(published[0]?.body ?? "", /📝 Review limitations · 1/u);
+            assert.doesNotMatch(published[0]?.body ?? "", /declared limitation/u);
+          }
+          assert.deepEqual(
+            published.map((review) => review.event),
+            interact ? [incomplete ? "COMMENT" : "APPROVE"] : [],
+          );
+          const warnings = output.filter((line) => line.startsWith("::warning::"));
+          assert.equal(warnings.length, 1);
+          assert.match(warnings[0] ?? "", /\[REDACTED\], #13 \(HTTP 403\)/u);
+          assert.doesNotMatch(warnings[0] ?? "", /#12|denied-body-secret|test-token/u);
+          const records = diagnosticLines.map(
+            (line) => JSON.parse(line.slice(line.indexOf("{"))) as Record<string, unknown>,
+          );
+          const denied = records.filter(
+            (record) => (record.details as Record<string, unknown> | undefined)?.status === 403,
+          );
+          assert.equal(denied.length, 2);
+          assert.ok(
+            denied.every(
+              (record) => record.operation === "rest.issue.lookup" && record.outcome === "skipped",
+            ),
+          );
+          assert.doesNotMatch(diagnosticLines.join(""), /denied-body-secret|test-token/u);
+        },
+      );
+    }
+  }
+});
+
 test("skips an identical current-head review by the authenticated user", async (t) => {
   const { context, workspace } = await cleanWorkspace(t);
   useWorkspace(t, workspace);
@@ -641,7 +886,7 @@ test("skips an identical current-head review by the authenticated user", async (
       createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
       runGoals: () => {
         goalRuns += 1;
-        return Promise.resolve([]);
+        return Promise.resolve({ goals: [] });
       },
       writeSummary: () => Promise.resolve(),
     },
@@ -700,13 +945,20 @@ test("passes immutable context snapshots to goals and cleans them after the run"
         assert.equal(await readFile(snapshotPath, "utf8"), originalContent);
         await writeFile(contextPath, "changed after capture\n");
         assert.equal(await readFile(snapshotPath, "utf8"), originalContent);
-        return [
-          {
-            prompt: "Review ticket requirements.",
-            status: "completed",
-            submission: { summary: "clean", findings: [] },
-          },
-        ];
+        return {
+          goals: [
+            {
+              inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+              prompt: "Review ticket requirements.",
+              status: "completed",
+              submission: {
+                limitations: [],
+                summary: "clean",
+                findings: [],
+              },
+            },
+          ],
+        };
       },
       writeSummary: () => Promise.resolve(),
     },
@@ -722,6 +974,7 @@ test("falls back from a rejected approval to a comment review", async (t) => {
   const { context, workspace } = await cleanWorkspace(t);
   useWorkspace(t, workspace);
   const requests: PullRequestReviewRequest[] = [];
+  let summaries = 0;
   const api = {
     ...emptyConversationApi(),
     getPullRequestRefs: () =>
@@ -744,17 +997,29 @@ test("falls back from a rejected approval to a comment review", async (t) => {
     readEventContext: () => Promise.resolve(context),
     createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
     runGoals: () =>
-      Promise.resolve([
-        {
-          prompt: "correctness",
-          status: "completed",
-          submission: { summary: "clean", findings: [] },
-        },
-      ]),
-    writeSummary: () => Promise.resolve(),
+      Promise.resolve({
+        goals: [
+          {
+            inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+            prompt: "correctness",
+            status: "completed",
+            submission: {
+              limitations: [{ paths: [], reason: "This feature is intentionally unsupported." }],
+              summary: "clean",
+              findings: [],
+            },
+          },
+        ],
+      }),
+    writeSummary: () => {
+      summaries += 1;
+      return Promise.resolve();
+    },
   });
 
   assert.equal(result.skipped, false);
+  assert.equal(summaries, 1);
+  assert.ok(requests.every((request) => request.body.includes("📝 Review limitations · 1")));
   assert.deepEqual(
     requests.map((request) => request.event),
     ["APPROVE", "COMMENT"],
@@ -782,13 +1047,20 @@ test("downgrades a stale auto-approval to a captured comment", async (t) => {
     readEventContext: () => Promise.resolve(context),
     createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
     runGoals: () =>
-      Promise.resolve([
-        {
-          prompt: "correctness",
-          status: "completed",
-          submission: { summary: "clean", findings: [] },
-        },
-      ]),
+      Promise.resolve({
+        goals: [
+          {
+            inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+            prompt: "correctness",
+            status: "completed",
+            submission: {
+              limitations: [],
+              summary: "clean",
+              findings: [],
+            },
+          },
+        ],
+      }),
     writeSummary: () => Promise.resolve(),
   });
 
@@ -818,13 +1090,20 @@ test("downgrades approval when the captured base changed", async (t) => {
     readEventContext: () => Promise.resolve(context),
     createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
     runGoals: () =>
-      Promise.resolve([
-        {
-          prompt: "correctness",
-          status: "completed",
-          submission: { summary: "clean", findings: [] },
-        },
-      ]),
+      Promise.resolve({
+        goals: [
+          {
+            inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+            prompt: "correctness",
+            status: "completed",
+            submission: {
+              limitations: [],
+              summary: "clean",
+              findings: [],
+            },
+          },
+        ],
+      }),
     writeSummary: () => Promise.resolve(),
   });
 
@@ -850,13 +1129,20 @@ test("propagates non-approval review failures", async (t) => {
       readEventContext: () => Promise.resolve(context),
       createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
       runGoals: () =>
-        Promise.resolve([
-          {
-            prompt: "correctness",
-            status: "completed",
-            submission: { summary: "finding", findings: [] },
-          },
-        ]),
+        Promise.resolve({
+          goals: [
+            {
+              inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+              prompt: "correctness",
+              status: "completed",
+              submission: {
+                limitations: [],
+                summary: "finding",
+                findings: [],
+              },
+            },
+          ],
+        }),
       writeSummary: () => Promise.resolve(),
     }),
     /GitHub unavailable/u,
@@ -901,13 +1187,20 @@ test("reviews the captured pull request discussion without rechecking it", async
     readEventContext: () => Promise.resolve(context),
     createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
     runGoals: () =>
-      Promise.resolve([
-        {
-          prompt: "correctness",
-          status: "completed",
-          submission: { summary: "clean", findings: [] },
-        },
-      ]),
+      Promise.resolve({
+        goals: [
+          {
+            inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+            prompt: "correctness",
+            status: "completed",
+            submission: {
+              limitations: [],
+              summary: "clean",
+              findings: [],
+            },
+          },
+        ],
+      }),
     writeSummary: () => Promise.resolve(),
   });
   assert.equal(result.skipped, false);
@@ -937,13 +1230,20 @@ test("reviews the captured event refs without querying their live state", async 
     readEventContext: () => Promise.resolve(context),
     createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
     runGoals: () =>
-      Promise.resolve([
-        {
-          prompt: "correctness",
-          status: "completed",
-          submission: { summary: "clean", findings: [] },
-        },
-      ]),
+      Promise.resolve({
+        goals: [
+          {
+            inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+            prompt: "correctness",
+            status: "completed",
+            submission: {
+              limitations: [],
+              summary: "clean",
+              findings: [],
+            },
+          },
+        ],
+      }),
     writeSummary: () => Promise.resolve(),
   });
   assert.equal(result.skipped, false);
@@ -1031,13 +1331,20 @@ test("reconciles interactive lifecycle state before and after the current review
     readEventContext: () => Promise.resolve(context),
     createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
     runGoals: () =>
-      Promise.resolve([
-        {
-          prompt: "correctness",
-          status: "completed",
-          submission: { summary: "clean", findings: [] },
-        },
-      ]),
+      Promise.resolve({
+        goals: [
+          {
+            inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+            prompt: "correctness",
+            status: "completed",
+            submission: {
+              limitations: [],
+              summary: "clean",
+              findings: [],
+            },
+          },
+        ],
+      }),
     writeSummary: () => Promise.resolve(),
   });
   assert.equal(result.skipped, false);
@@ -1086,13 +1393,20 @@ test("keeps lifecycle mutations disabled in summary-only mode", async (t) => {
     readEventContext: () => Promise.resolve(context),
     createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
     runGoals: () =>
-      Promise.resolve([
-        {
-          prompt: "correctness",
-          status: "completed",
-          submission: { summary: "clean", findings: [] },
-        },
-      ]),
+      Promise.resolve({
+        goals: [
+          {
+            inspection: { observedPaths: ["review.txt"], missingPaths: [] },
+            prompt: "correctness",
+            status: "completed",
+            submission: {
+              limitations: [],
+              summary: "clean",
+              findings: [],
+            },
+          },
+        ],
+      }),
     writeSummary: () => Promise.resolve(),
   });
   assert.equal(result.skipped, false);
@@ -1131,22 +1445,26 @@ test("publishes 25 inline findings and writes overflow to the run summary", asyn
     createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
     readFiles: () => Promise.resolve(files),
     runGoals: () =>
-      Promise.resolve([
-        {
-          prompt: "correctness",
-          status: "completed",
-          submission: {
-            summary: "overflow",
-            findings: files.map((file, index) => ({
-              title: `Finding ${String(index).padStart(2, "0")}`,
-              severity: "MODERATE" as const,
-              body: `Evidence ${index}`,
-              path: file.path,
-              line: 1,
-            })),
+      Promise.resolve({
+        goals: [
+          {
+            inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
+            prompt: "correctness",
+            status: "completed",
+            submission: {
+              limitations: [],
+              summary: "overflow",
+              findings: files.map((file, index) => ({
+                title: `Finding ${String(index).padStart(2, "0")}`,
+                severity: "MODERATE" as const,
+                body: `Evidence ${index}`,
+                path: file.path,
+                line: 1,
+              })),
+            },
           },
-        },
-      ]),
+        ],
+      }),
     writeSummary: (summaryContext, review, goals) => {
       publicationOrder.push("summary");
       summaryWrites += 1;
@@ -1162,4 +1480,264 @@ test("publishes 25 inline findings and writes overflow to the run summary", asyn
   assert.equal(summaryWrites, 1);
   assert.deepEqual(publicationOrder, ["summary", "review"]);
   assert.match(summary, /Finding 25/u);
+});
+
+test("a review deadline publishes completed goals as a partial review and fails the action", async (t) => {
+  const { context, workspace } = await cleanWorkspace(t);
+  useWorkspace(t, workspace);
+  const info: string[] = [];
+  t.mock.method(process.stdout, "write", (chunk: string | Uint8Array) => {
+    info.push(chunk.toString());
+    return true;
+  });
+  const files = [
+    {
+      path: "src/change.ts",
+      status: "modified",
+      additions: 1,
+      deletions: 0,
+      changes: 1,
+      patch: "@@ -0,0 +1 @@\n+change",
+      addedLines: new Set([1]),
+    },
+  ];
+  let request: PullRequestReviewRequest | undefined;
+  let summary = "";
+  let goalDeadline: number | undefined;
+  const startedAt = Date.now();
+  const api = {
+    ...emptyConversationApi("review-action"),
+    createReview: (_context: PullRequestContext, reviewRequest: PullRequestReviewRequest) => {
+      request = reviewRequest;
+      return Promise.resolve();
+    },
+  } as unknown as GitHubApi;
+  const pending = runAction(
+    actionReader({
+      "review-prompts": JSON.stringify([{ prompt: "correctness" }, { prompt: "security" }]),
+      "review-deadline-minutes": "30",
+    }),
+    [],
+    {
+      createApi: () => api,
+      readEventContext: () => Promise.resolve(context),
+      createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
+      readFiles: () => Promise.resolve(files),
+      runGoals: (_context, _files, _conversation, goalConfig) => {
+        goalDeadline = goalConfig.reviewDeadlineAt;
+        return Promise.resolve({
+          goals: [
+            {
+              inspection: { observedPaths: ["src/change.ts"], missingPaths: [] },
+              prompt: "correctness",
+              status: "completed",
+              submission: {
+                limitations: [],
+                summary: "done",
+                findings: [
+                  {
+                    title: "Finished goal finding",
+                    severity: "MODERATE" as const,
+                    body: "Evidence",
+                    path: "src/change.ts",
+                    line: 1,
+                  },
+                ],
+              },
+            },
+            {
+              inspection: { observedPaths: [], missingPaths: ["src/change.ts"] },
+              prompt: "security",
+              status: "failed",
+              error: "Review deadline reached.",
+              diagnostics: {
+                submissionAttempts: 0,
+                repairAttempts: 0,
+                evidenceReferences: 0,
+                rejectionCounts: {},
+                termination: "deadline",
+              },
+            },
+          ],
+        });
+      },
+      writeSummary: (summaryContext, review, goals) => {
+        summary = buildRunSummary(summaryContext, review, goals);
+        return Promise.resolve();
+      },
+    },
+  );
+
+  await assert.rejects(
+    pending,
+    /^Error: The review was posted as a partial result because one or more goals failed or remain incomplete\.$/u,
+  );
+  assert.ok(goalDeadline !== undefined);
+  assert.ok(goalDeadline >= startedAt + 30 * 60_000 && goalDeadline <= Date.now() + 30 * 60_000);
+  assert.equal(request?.event, "COMMENT");
+  assert.equal(request?.comments.length, 1);
+  assert.match(request?.body ?? "", /Configured review deadline reached/u);
+  assert.match(summary, /Configured review deadline reached/u);
+  assert.match(
+    info.join(""),
+    /Review deadline: 30 min; goal sessions stop at \d{4}-\d\d-\d\dT[\d:.]+Z; wrap-up cue from \d{4}-\d\d-\d\dT[\d:.]+Z\./u,
+  );
+});
+
+function verificationFixture() {
+  const files = [
+    {
+      path: "src/change.ts",
+      status: "modified",
+      additions: 2,
+      deletions: 0,
+      changes: 2,
+      patch: "@@ -0,0 +1,2 @@\n+change\n+second",
+      addedLines: new Set([1, 2]),
+    },
+  ];
+  const goals: GoalResult[] = [
+    {
+      inspection: { observedPaths: ["src/change.ts"], missingPaths: [] },
+      prompt: "correctness",
+      status: "completed",
+      tokenUsage: { models: [], complete: true },
+      submission: {
+        limitations: [],
+        summary: "done",
+        findings: [
+          {
+            title: "Refuted defect",
+            severity: "MODERATE",
+            body: "Evidence",
+            path: "src/change.ts",
+            line: 1,
+          },
+        ],
+      },
+    },
+  ];
+  return { files, goals };
+}
+
+test("auto-approve with a withheld Moderate finding posts a comment and summarizes the verifier", async (t) => {
+  const { context, workspace } = await cleanWorkspace(t);
+  useWorkspace(t, workspace);
+  const { files, goals } = verificationFixture();
+  const output: string[] = [];
+  t.mock.method(process.stdout, "write", (chunk: string | Uint8Array) => {
+    output.push(chunk.toString());
+    return true;
+  });
+  let request: PullRequestReviewRequest | undefined;
+  let summary = "";
+  const verified: string[] = [];
+  const api = {
+    ...emptyConversationApi("review-action"),
+    createReview: (_context: PullRequestContext, reviewRequest: PullRequestReviewRequest) => {
+      request = reviewRequest;
+      return Promise.resolve();
+    },
+  } as unknown as GitHubApi;
+  const result = await runAction(
+    actionReader({ "auto-approve": "true", "verify-findings": "true" }),
+    [],
+    {
+      createApi: () => api,
+      readEventContext: () => Promise.resolve(context),
+      createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
+      readFiles: () => Promise.resolve(files),
+      runGoals: () => Promise.resolve({ goals }),
+      runFindingVerifiers: (_context, findings) => {
+        verified.push(...findings.map(({ title }) => title));
+        return Promise.resolve(
+          findings.map((finding) => ({
+            finding,
+            status: "completed" as const,
+            verdict: "refuted" as const,
+            confidence: "high" as const,
+            rationale: "The caller rejects this input with test-ai-secret first.",
+            readCitedFile: true,
+            elapsedMs: 5,
+            tokenUsage: {
+              models: [
+                {
+                  model: "verifier-model",
+                  inputTokens: 11,
+                  outputTokens: 2,
+                  cacheReadInputTokens: 0,
+                  cacheCreationInputTokens: 0,
+                },
+              ],
+              complete: true,
+            },
+          })),
+        );
+      },
+      writeSummary: (summaryContext, review, summaryGoals) => {
+        summary = buildRunSummary(summaryContext, review, summaryGoals);
+        return Promise.resolve();
+      },
+    },
+  );
+
+  assert.deepEqual(verified, ["Refuted defect"]);
+  assert.equal(result.review?.findings.length, 0);
+  assert.equal(request?.event, "COMMENT");
+  assert.deepEqual(request.comments, []);
+  assert.match(
+    request.body,
+    /1 finding\(s\) were withheld after independent verification; see the workflow summary\./u,
+  );
+  assert.match(request.body, /verifier-model/u);
+  assert.match(summary, /Withheld after verification · 1/u);
+  assert.match(summary, /Refuted defect/u);
+  assert.match(summary, /\\\[REDACTED\\\] first/u);
+  assert.doesNotMatch(summary, /test-ai-secret/u);
+  assert.equal(result.review?.tokenUsage.totals.inputTokens, 11);
+  assert.ok(
+    output.some((line) =>
+      line.includes(
+        "Approval withheld: verification removed a Moderate or higher finding. Withheld: 1 (MODERATE).",
+      ),
+    ),
+  );
+  assert.ok(
+    output.some((line) => line.includes("action.review.verify") && line.includes('"candidates":1')),
+  );
+});
+
+test("verification off starts no verifier and publishes the same review", async (t) => {
+  const { context, workspace } = await cleanWorkspace(t);
+  useWorkspace(t, workspace);
+  const { files, goals } = verificationFixture();
+  const requests: PullRequestReviewRequest[] = [];
+  const summaries: string[] = [];
+  const api = {
+    ...emptyConversationApi("review-action"),
+    createReview: (_context: PullRequestContext, reviewRequest: PullRequestReviewRequest) => {
+      requests.push(reviewRequest);
+      return Promise.resolve();
+    },
+  } as unknown as GitHubApi;
+  for (const reader of [actionReader(), actionReader({ "verify-findings": "false" })])
+    await runAction(reader, [], {
+      createApi: () => api,
+      readEventContext: () => Promise.resolve(context),
+      createWorkspace: () => Promise.reject(new Error("unexpected temporary workspace")),
+      readFiles: () => Promise.resolve(files),
+      runGoals: () => Promise.resolve({ goals }),
+      runFindingVerifiers: () => Promise.reject(new Error("verification must stay off")),
+      writeSummary: (summaryContext, review, summaryGoals) => {
+        summaries.push(buildRunSummary(summaryContext, review, summaryGoals));
+        return Promise.resolve();
+      },
+    });
+
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0], requests[1]);
+  assert.equal(requests[0]?.comments.length, 1);
+  assert.doesNotMatch(requests[0]?.body ?? "", /withheld/u);
+  assert.equal(summaries[0], summaries[1]);
+  assert.doesNotMatch(summaries[0] ?? "", /Withheld after verification/u);
 });

@@ -10,13 +10,95 @@ import {
 } from "../src/lib/aggregate.js";
 import type { GoalResult, ReviewConfig } from "../src/lib/types.js";
 import { config, context, files } from "./aggregate-test-fixtures.js";
+import { redactGoalResults } from "../src/lib/redaction.js";
+import { acceptedSubmissionResult } from "../src/runtime/review-submission.js";
+
+test("partial review summaries identify incomplete checks without publishing raw goal errors", () => {
+  const diagnostics = (termination: string) => ({
+    submissionAttempts: 1,
+    repairAttempts: 0,
+    evidenceReferences: 0,
+    rejectionCounts: {},
+    termination,
+  });
+  const changed = files[0];
+  assert.ok(changed);
+  const goals: readonly GoalResult[] = [
+    {
+      prompt: "PRIVATE GOAL",
+      status: "completed",
+      inspection: { observedPaths: [changed.path], missingPaths: [] },
+      submission: { summary: "PRIVATE SUMMARY", findings: [], limitations: [] },
+    },
+    {
+      prompt: "PRIVATE GOAL",
+      status: "incomplete",
+      error: "PRIVATE RAW ERROR",
+      inspection: { observedPaths: [], missingPaths: [changed.path] },
+      diagnostics: diagnostics("max-turns-exhausted"),
+    },
+    {
+      prompt: "PRIVATE GOAL",
+      status: "incomplete",
+      submission: {
+        summary: "PRIVATE SUMMARY",
+        findings: [],
+        limitations: [{ paths: [], reason: "<SCRIPT> private-token [why](https://example.test)" }],
+      },
+    },
+    { prompt: "PRIVATE GOAL", status: "failed", error: "<script> PRIVATE RAW ERROR" },
+    ...["validation-exhausted", "inspection-stalled", "recovery-limit", "unknown"].map(
+      (termination) => ({
+        prompt: "PRIVATE GOAL",
+        status: "incomplete" as const,
+        diagnostics: diagnostics(termination),
+      }),
+    ),
+  ];
+  const redacted = redactGoalResults(goals, ["private-token"]);
+  const review = aggregateReview(context, config, files, redacted);
+  const body = buildReviewBody(review, redacted);
+  const summary = buildRunSummary(context, review, redacted);
+  for (const output of [body, summary]) {
+    assert.match(output, /Check \| Result \| Reason/u);
+    assert.match(
+      output,
+      /\| 2 \| Incomplete \| Configured SDK turn limit reached; 1 changed path unread/u,
+    );
+    assert.match(output, /\| 3 \| Incomplete \| Required investigation did not finish/u);
+    assert.match(output, /\| 4 \| Failed \| Goal failed/u);
+    assert.match(output, /Submission correction budget exhausted/u);
+    assert.match(output, /Required inspection stopped making progress/u);
+    assert.match(output, /Configured recovery limit reached/u);
+    assert.match(output, /Required investigation did not finish/u);
+    assert.doesNotMatch(
+      output,
+      /PRIVATE GOAL|PRIVATE SUMMARY|PRIVATE RAW ERROR|private-token|<script>/iu,
+    );
+  }
+  assert.doesNotMatch(body, /(?<!\\)\[why\]\(https/u);
+  assert.match(body, /&lt;SCRIPT&gt;/u);
+  assert.doesNotMatch(body, /declared limitation/u);
+  assert.match(summary, /&lt;SCRIPT&gt;/u);
+  const failed = goals[3];
+  assert.ok(failed);
+  const many = Array.from({ length: 50 }, () => failed);
+  const bounded = buildReviewBody(aggregateReview(context, config, files, many), many);
+  assert.match(bounded, /30 more incomplete checks omitted/u);
+  assert.ok(bounded.length < 60_000);
+});
 
 test("renders a clean review without exposing goal internals", () => {
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "PRIVATE REVIEW GOAL",
       status: "completed",
-      submission: { summary: "PRIVATE MODEL SUMMARY", findings: [] },
+      submission: {
+        limitations: [],
+        summary: "PRIVATE MODEL SUMMARY",
+        findings: [],
+      },
     },
   ];
   const review = aggregateReview(context, config, files, goals);
@@ -27,14 +109,181 @@ test("renders a clean review without exposing goal internals", () => {
   assert.doesNotMatch(body, /estimated cost|Pricing:|Rates per 1M/iu);
   assert.equal(review.event, "APPROVE");
   assert.doesNotMatch(body, /PRIVATE REVIEW GOAL|PRIVATE MODEL SUMMARY|### Goals|completed/u);
+  assert.doesNotMatch(body, /📝 Review limitations/u);
+});
+
+test("requires canonical inspection and completed investigation from every goal", () => {
+  const complete = {
+    prompt: "check",
+    status: "completed",
+    submission: { summary: "clean", findings: [], limitations: [] },
+    inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
+  } satisfies GoalResult;
+  const withoutInspection: GoalResult = {
+    prompt: complete.prompt,
+    status: complete.status,
+    submission: complete.submission,
+  };
+  const variants: readonly GoalResult[] = [
+    withoutInspection,
+    { ...complete, inspection: { observedPaths: [], missingPaths: [] } },
+    {
+      ...complete,
+      inspection: {
+        observedPaths: files.map((file) => file.path),
+        missingPaths: ["src/change.ts"],
+      },
+    },
+  ];
+  for (const invalid of variants) {
+    const review = aggregateReview(context, config, files, [complete, invalid]);
+    assert.equal(review.event, "COMMENT");
+    assert.equal(review.partial, true);
+  }
+  assert.equal(aggregateReview(context, config, [], [withoutInspection]).event, "COMMENT");
+  assert.equal(aggregateReview(context, config, [], []).event, "COMMENT");
+  assert.equal(
+    aggregateReview(context, config, files, [complete], { coverageGoals: [] }).event,
+    "COMMENT",
+  );
+});
+
+test("projects only public finding fields even when callers supply private proof", () => {
+  const privateFinding = {
+    title: "Unchecked result",
+    severity: "HIGH" as const,
+    body: "A caller ignores an error.",
+    path: "src/change.ts",
+    line: 1,
+    evidenceRefs: ["ev-7"],
+    countercheck: "PRIVATE PROOF",
+    counterevidenceRefs: [],
+  };
+  const goals: GoalResult[] = [
+    {
+      prompt: "check",
+      status: "completed",
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
+      submission: { summary: "done", findings: [privateFinding], limitations: [] },
+    },
+  ];
+  const review = aggregateReview(context, config, files, goals);
+  assert.equal(review.findings.length, 1);
+  assert.doesNotMatch(
+    JSON.stringify(review),
+    /evidenceRefs|countercheck|counterevidenceRefs|PRIVATE PROOF|ev-7/u,
+  );
+});
+
+test("retains supported findings while suppressing approval for incomplete coverage", () => {
+  const goals: readonly GoalResult[] = [
+    {
+      inspection: { observedPaths: [...["src/change.ts"]], missingPaths: [...["src/other.ts"]] },
+      prompt: "correctness",
+      status: "incomplete",
+      error: "required evidence read did not finish",
+      diagnostics: {
+        submissionAttempts: 6,
+        repairAttempts: 5,
+        evidenceReferences: 3,
+        rejectionCounts: { "PRIVATE REJECTION": 6 },
+        termination: "PRIVATE TERMINATION",
+      },
+      submission: {
+        summary: "One supported issue; another path was not inspected.",
+        findings: [
+          {
+            title: "Unchecked return",
+            severity: "HIGH",
+            body: "The new caller drops a required error.",
+            path: "src/change.ts",
+            line: 1,
+          },
+        ],
+        limitations: [
+          { paths: ["src/other.ts"], reason: "The file read ended before completion." },
+        ],
+      },
+    },
+  ];
+  const review = aggregateReview(context, config, files, goals);
+  const body = buildReviewBody(review, goals);
+  const summary = buildRunSummary(context, review, goals);
+
+  assert.equal(review.partial, true);
+  assert.equal(review.allGoalsFailed, false);
+  assert.equal(review.event, "COMMENT");
+  assert.equal(review.findings.length, 1);
+  assert.match(body, /Review incomplete/u);
+  assert.doesNotMatch(body, /PRIVATE REJECTION|PRIVATE TERMINATION|submissionAttempts/u);
+  assert.match(summary, /Required evidence gathering could not finish/u);
+  assert.match(summary, /src\/other\.ts/u);
+});
+
+test("completed limitations remain informational and appear in both public outputs", () => {
+  const goal: GoalResult = {
+    ...acceptedSubmissionResult(
+      "PRIVATE GOAL",
+      {
+        summary: "PRIVATE SUMMARY",
+        findings: [],
+        limitations: [
+          { paths: [files[0]?.path ?? ""], reason: "This feature is intentionally unsupported." },
+          { paths: [], reason: "private-token <script> & [unavailable](https://example.test)" },
+        ],
+      },
+      { checked: true, failures: "" },
+      [],
+      true,
+    ),
+    inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
+  };
+  const redacted = redactGoalResults([goal], ["private-token"]);
+  const review = aggregateReview(context, config, files, redacted);
+  assert.equal(goal.status, "completed");
+  assert.equal(goal.error, undefined);
+  assert.equal(review.event, "APPROVE");
+  assert.equal(review.partial, false);
+  assert.equal(
+    aggregateReview(context, { ...config, autoApprove: false }, files, redacted).event,
+    "COMMENT",
+  );
+  for (const output of [
+    buildReviewBody(review, redacted),
+    buildRunSummary(context, review, redacted),
+  ]) {
+    assert.match(output, /<summary>📝 Review limitations · 2<\/summary>/u);
+    assert.match(
+      output,
+      /\| 1 \| <code>src\/change\.ts<\/code> \| This feature is intentionally unsupported/u,
+    );
+    assert.match(output, /\| 1 \| Whole check \|/u);
+    assert.match(output, /REDACTED/u);
+    assert.match(output, /&lt;script&gt;/u);
+    assert.doesNotMatch(
+      output,
+      /private-token|<script>|PRIVATE GOAL|PRIVATE SUMMARY|<details open/iu,
+    );
+    assert.doesNotMatch(
+      output,
+      /Incomplete checks|Incomplete investigation|Goal-wide limitations|declared limitation/u,
+    );
+    assert.ok(output.indexOf("🔍 Review coverage") < output.indexOf("📝 Review limitations"));
+    assert.ok(output.indexOf("📝 Review limitations") < output.indexOf("📊 Token usage"));
+  }
 });
 
 test("combines token usage across every goal without showing cost when pricing is absent", () => {
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "one",
       status: "completed",
-      submission: { summary: "clean", findings: [] },
+      submission: {
+        limitations: [],
+        summary: "clean",
+        findings: [],
+      },
       tokenUsage: {
         complete: true,
         models: [
@@ -50,9 +299,14 @@ test("combines token usage across every goal without showing cost when pricing i
       },
     },
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "two",
       status: "completed",
-      submission: { summary: "clean", findings: [] },
+      submission: {
+        limitations: [],
+        summary: "clean",
+        findings: [],
+      },
       tokenUsage: {
         complete: true,
         models: [
@@ -106,9 +360,14 @@ test("prices raw model IDs before canonical IDs and labels unknown models as a l
   };
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "pricing",
       status: "completed",
-      submission: { summary: "clean", findings: [] },
+      submission: {
+        limitations: [],
+        summary: "clean",
+        findings: [],
+      },
       tokenUsage: {
         complete: true,
         models: [
@@ -173,9 +432,14 @@ test("rounds only the grand total and preserves escaped currency and model text"
   const dangerousModel = "</details>\n# injected";
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "pricing",
       status: "completed",
-      submission: { summary: "clean", findings: [] },
+      submission: {
+        limitations: [],
+        summary: "clean",
+        findings: [],
+      },
       tokenUsage: {
         complete: true,
         models: [
@@ -229,9 +493,11 @@ test("rounds only the grand total and preserves escaped currency and model text"
 test("formats four public severities without exposing goal provenance", () => {
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "PRIVATE SECURITY GOAL",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "PRIVATE FINDING SUMMARY",
         findings: [
           {
@@ -304,9 +570,11 @@ test("allows only low findings through the automatic approval threshold", () => 
   ] as const) {
     const review = aggregateReview(context, config, files, [
       {
+        inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
         prompt: "threshold",
         status: "completed",
         submission: {
+          limitations: [],
           summary: "threshold",
           findings: [{ title: `${severity} issue`, severity, body: "Actionable defect." }],
         },
@@ -319,9 +587,11 @@ test("allows only low findings through the automatic approval threshold", () => 
 test("deduplicates findings, preserves the strongest severity, and verifies diff locations", () => {
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "correctness",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "found issue",
         findings: [
           {
@@ -342,9 +612,11 @@ test("deduplicates findings, preserves the strongest severity, and verifies diff
       },
     },
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "security",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "same issue",
         findings: [
           {
@@ -378,9 +650,11 @@ test("deduplicates findings, preserves the strongest severity, and verifies diff
 test("keeps a generated AI prompt paired with its verified range while merging duplicates", () => {
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "correctness",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "found issue",
         findings: [
           {
@@ -395,9 +669,11 @@ test("keeps a generated AI prompt paired with its verified range while merging d
       },
     },
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "security",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "same issue",
         findings: [
           {
@@ -472,11 +748,15 @@ test("does not include secrets in duplicate markers", () => {
   assert.notEqual(briefingMarker, marker);
   assert.notEqual(briefingMarker, reviewMarker(context, config, "", [], "briefing-b"));
   assert.equal(
-    aggregateReview(context, config, files, [], "conversation-a").marker,
+    aggregateReview(context, config, files, [], { conversationDigest: "conversation-a" }).marker,
     contextualMarker,
   );
   assert.equal(
-    aggregateReview(context, config, files, [], "", [], "briefing-a").marker,
+    aggregateReview(context, config, files, [], {
+      conversationDigest: "",
+      contextFiles: [],
+      briefingDigest: "briefing-a",
+    }).marker,
     briefingMarker,
   );
   assert.notEqual(
@@ -516,7 +796,10 @@ test("binds duplicate review identity to context contents and goal authorization
   );
   assert.notEqual(first, reviewMarker(context, config, "conversation", [[], [ticket, policy]]));
   assert.equal(
-    aggregateReview(context, config, files, [], "conversation", [[ticket, policy], []]).marker,
+    aggregateReview(context, config, files, [], {
+      conversationDigest: "conversation",
+      contextFiles: [[ticket, policy], []],
+    }).marker,
     first,
   );
   assert.equal(first.includes(ticket.path), false);
@@ -578,9 +861,11 @@ test("includes stable pricing configuration in duplicate marker identity", () =>
 test("maps ranges and renders default-collapsed AI prompts with safe fences", () => {
   const goals: readonly GoalResult[] = [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "range",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "range",
         findings: [
           {
@@ -626,9 +911,11 @@ test("maps ranges and renders default-collapsed AI prompts with safe fences", ()
 test("rejects oversized finding ranges before location verification", () => {
   const review = aggregateReview(context, config, files, [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "range",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "range",
         findings: [
           {
@@ -651,9 +938,11 @@ test("rejects oversized finding ranges before location verification", () => {
 test("omits AI prompts when the inline range cannot be verified", () => {
   const review = aggregateReview(context, config, files, [
     {
+      inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
       prompt: "invalid suggestion location",
       status: "completed",
       submission: {
+        limitations: [],
         summary: "invalid suggestion location",
         findings: [
           {
@@ -673,9 +962,14 @@ test("omits AI prompts when the inline range cannot be verified", () => {
     () =>
       buildReviewRequest(context, review, [
         {
+          inspection: { observedPaths: files.map((file) => file.path), missingPaths: [] },
           prompt: "invalid suggestion location",
           status: "completed",
-          submission: { summary: "unused", findings: [] },
+          submission: {
+            limitations: [],
+            summary: "unused",
+            findings: [],
+          },
         },
       ]),
     /without a verified added-line location/u,

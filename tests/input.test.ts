@@ -5,12 +5,37 @@ import {
   inputInternals,
   inputSecretCandidates,
   readReviewConfig,
+  readUrl,
   reviewSecretCandidates,
 } from "../src/lib/input.js";
 
 function reader(values: Record<string, string>) {
   return { get: (name: string): string => values[name] ?? "" };
 }
+
+test("Codex inputs preserve model aliases, effort, and generic proxy settings", () => {
+  const values = {
+    "github-pat": "token",
+    "ai-base-url": "https://proxy.example/v1",
+    "ai-secret": "key",
+    model: "gpt-6.1-sol/my-route",
+    "review-prompts": '[{"prompt":"Review"}]',
+  };
+  const defaults = readReviewConfig(reader(values));
+  assert.equal(defaults.executor, "claude");
+  assert.equal(defaults.maxTurns, 50);
+  const codex = readReviewConfig(
+    reader({
+      ...values,
+      executor: "codex",
+      effort: "max",
+    }),
+  );
+  assert.equal(codex.executor, "codex");
+  assert.equal(codex.model, values.model);
+  assert.equal(codex.effort, "max");
+  assert.throws(() => readReviewConfig(reader({ ...values, executor: "other" })), /executor/u);
+});
 
 test("reads structured goals and strict HTTP MCP configuration", () => {
   const config = readReviewConfig(
@@ -557,4 +582,76 @@ server:
   assert.ok(secrets.includes('secret\\"with-escape'));
   assert.equal(secrets.includes("public"), false);
   assert.equal(secrets.includes("public-value"), true);
+});
+
+test("shared URL policy normalizes only pathname slashes and preserves query data", () => {
+  const values = {
+    "github-pat": "fixture-token",
+    "ai-secret": "fixture-key",
+    model: "test",
+    "review-prompts": '[{"prompt":"Review"}]',
+  };
+  for (const [value, expected] of [
+    [" https://proxy.example/v1///?q=/ ", "https://proxy.example/v1?q=/"],
+    ["http://proxy.example/", "http://proxy.example/"],
+    ["https://proxy.example/v1///#section", "https://proxy.example/v1#section"],
+  ] as const) {
+    assert.equal(readUrl(value, "endpoint"), expected);
+    assert.equal(readReviewConfig(reader({ ...values, "ai-base-url": value })).aiBaseUrl, expected);
+  }
+  for (const value of [
+    "",
+    "relative",
+    "ftp://proxy.example",
+    "https://user:fixture-password@proxy.example",
+    `https://proxy.example/${"x".repeat(2_000)}`,
+  ])
+    assert.throws(
+      () => readUrl(value, "endpoint"),
+      (error: unknown) =>
+        error instanceof Error &&
+        error.message.startsWith("endpoint") &&
+        !error.message.includes("fixture-password"),
+    );
+  assert.throws(() => readUrl("http://mcp.example", "MCP endpoint", true), /must use https/u);
+});
+
+test("secret candidates retain original endpoint spellings and JSON-escaped forms", () => {
+  const original = 'https://mcp.example/tools///?tenant="private-route"';
+  const config = readReviewConfig(
+    reader({
+      "github-pat": "fixture-token",
+      "ai-secret": "fixture-secret",
+      "ai-base-url": "https://model.example/v1",
+      model: "fixture",
+      "review-prompts": '[{"prompt":"Review"}]',
+    }),
+  );
+  const candidates = reviewSecretCandidates(config, [original]);
+  assert.ok(candidates.includes(original));
+  assert.ok(candidates.includes(JSON.stringify(original).slice(1, -1)));
+  assert.ok(candidates.includes(config.aiBaseUrl));
+});
+
+test("review-deadline-minutes is optional and bounded to whole minutes from 5 to 360", () => {
+  const values = {
+    "github-pat": "token",
+    "ai-base-url": "https://ai.example.test",
+    "ai-secret": "key",
+    model: "review-model",
+    "review-prompts": '[{"prompt":"Review"}]',
+  };
+  const unset = readReviewConfig(reader(values));
+  assert.equal(unset.reviewDeadlineMinutes, undefined);
+  assert.equal(Object.hasOwn(unset, "reviewDeadlineMinutes"), false);
+  assert.equal(
+    readReviewConfig(reader({ ...values, "review-deadline-minutes": " 40 " }))
+      .reviewDeadlineMinutes,
+    40,
+  );
+  for (const invalid of ["4", "361", "abc", "1.5"])
+    assert.throws(
+      () => readReviewConfig(reader({ ...values, "review-deadline-minutes": invalid })),
+      /^Error: Input 'review-deadline-minutes' must be an integer between 5 and 360\.$/u,
+    );
 });

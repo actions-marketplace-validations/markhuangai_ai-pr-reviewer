@@ -29,7 +29,7 @@ import {
   mapConversationBodies,
   type ReviewConversationSnapshot,
 } from "./lib/review-context.js";
-import { redact } from "./lib/redaction.js";
+import { redact, redactDiscovery, redactGoalResults as redactGoals } from "./lib/redaction.js";
 import { DiagnosticLogger, type DiagnosticDescriptor } from "./lib/diagnostics.js";
 import { emptyReviewBriefing, reviewBriefingDigest } from "./lib/review-evidence.js";
 import type { ReviewLifecycleSnapshot } from "./lib/github-review-lifecycle.js";
@@ -43,6 +43,12 @@ import {
 } from "./lib/review-lifecycle.js";
 import { runReviewGoals } from "./runtime/agent.js";
 import { runResolutionVerifiers, type ResolutionQuery } from "./runtime/resolution-session.js";
+import { reviewDeadlineFrom, reviewDeadlineSummary } from "./runtime/review-deadline.js";
+import {
+  runFindingVerifiers,
+  verificationCandidates,
+  verifyReviewFindings,
+} from "./runtime/finding-verification.js";
 import {
   createPullRequestWorkspace,
   type PullRequestWorkspace,
@@ -53,6 +59,7 @@ import type {
   PullRequestReviewRequest,
   ReviewBriefing,
   ReviewRunResult,
+  ReviewVerificationOutcome,
 } from "./lib/types.js";
 
 const execFileAsync = promisify(execFile);
@@ -78,45 +85,6 @@ function actionDiagnosticContext(): Readonly<Record<string, unknown>> {
 
 function actionDescriptor(phase: string, operation: string, purpose: string): DiagnosticDescriptor {
   return { component: "action", phase, operation, purpose };
-}
-
-function redactGoals(
-  goals: readonly GoalResult[],
-  secrets: readonly string[],
-): readonly GoalResult[] {
-  return goals.map((goal) => ({
-    ...goal,
-    ...(goal.error === undefined ? {} : { error: redact(goal.error, secrets) }),
-    ...(goal.tokenUsage === undefined
-      ? {}
-      : {
-          tokenUsage: {
-            ...goal.tokenUsage,
-            models: goal.tokenUsage.models.map((usage) => ({
-              ...usage,
-              model: redact(usage.model, secrets),
-              ...(usage.canonicalModel === undefined
-                ? {}
-                : { canonicalModel: redact(usage.canonicalModel, secrets) }),
-            })),
-          },
-        }),
-    ...(goal.submission === undefined
-      ? {}
-      : {
-          submission: {
-            summary: redact(goal.submission.summary, secrets),
-            findings: goal.submission.findings.map((finding) => ({
-              ...finding,
-              title: redact(finding.title, secrets),
-              body: redact(finding.body, secrets),
-              ...(finding.agentPrompt === undefined
-                ? {}
-                : { agentPrompt: redact(finding.agentPrompt, secrets) }),
-            })),
-          },
-        }),
-  }));
 }
 
 function redactRequest(
@@ -272,6 +240,7 @@ export async function runAction(
     context: actionDiagnosticContext(),
   }),
 ): Promise<ReviewRunResult> {
+  const startedAt = Date.now();
   const environmentInputSecrets = Object.entries(process.env)
     .filter(([key]) => key.startsWith("INPUT_"))
     .map(([, value]) => value ?? "");
@@ -450,6 +419,17 @@ export async function runAction(
             )
           : emptyReviewBriefing();
       throwIfAborted(signal);
+      if (briefing.unavailableLinkedIssues?.length) {
+        const issues = briefing.unavailableLinkedIssues
+          .map((issue) => `#${issue.number}`)
+          .join(", ");
+        core.warning(
+          redact(
+            `Could not read optional linked issues ${issues} (HTTP 403). Continuing the review without that issue context; check the request diagnostics and the PAT's Issues: read access.`,
+            [...secrets, ...discoveredInputSecrets],
+          ),
+        );
+      }
       let resolvedThreadIds: readonly string[] = [];
       if (lifecycleApi !== undefined && lifecyclePreparation !== undefined) {
         resolvedThreadIds = await diagnostics.withSpan(
@@ -553,13 +533,21 @@ export async function runAction(
       };
       const redactedBriefing: ReviewBriefing = {
         linkedIssueReferencesTruncated: briefing.linkedIssueReferencesTruncated,
+        ...(briefing.unavailableLinkedIssues === undefined
+          ? {}
+          : { unavailableLinkedIssues: briefing.unavailableLinkedIssues }),
         linkedIssues: briefing.linkedIssues.map((issue) => ({
           ...issue,
           title: redact(issue.title, secrets),
           body: redact(issue.body, secrets),
         })),
       };
-      const rawGoals = await diagnostics.withSpan(
+      const deadline =
+        config.reviewDeadlineMinutes === undefined
+          ? undefined
+          : reviewDeadlineFrom(startedAt, config.reviewDeadlineMinutes);
+      if (deadline !== undefined) core.info(reviewDeadlineSummary(deadline));
+      const run = await diagnostics.withSpan(
         actionDescriptor(
           "review",
           "action.goals.run",
@@ -570,7 +558,7 @@ export async function runAction(
             redactedContext,
             files,
             redactedConversation,
-            config,
+            deadline === undefined ? config : { ...config, reviewDeadlineAt: deadline.at },
             preparedContextFiles.filesByGoal,
             workspace,
             undefined,
@@ -579,6 +567,8 @@ export async function runAction(
           ),
       );
       throwIfAborted(signal);
+      const rawGoals = run.goals;
+      const discovery = redactDiscovery(run.discovery, secrets);
       const goals = await diagnostics.withSpan(
         actionDescriptor(
           "review",
@@ -587,23 +577,49 @@ export async function runAction(
         ),
         () => redactGoals(rawGoals, secrets),
       );
-      const review = await diagnostics.withSpan(
+      const aggregate = (verification?: ReviewVerificationOutcome) =>
+        aggregateReview(context, config, files, goals, {
+          conversationDigest: conversation.snapshot.digest,
+          contextFiles: preparedContextFiles.identity,
+          briefingDigest: reviewBriefingDigest(context, briefing),
+          coverageGoals: rawGoals,
+          coverageDisplayPath: (path) => redact(path, secrets),
+          ...(discovery === undefined ? {} : { discovery }),
+          ...(verification === undefined ? {} : { verification }),
+        });
+      let review = await diagnostics.withSpan(
         actionDescriptor(
           "review",
           "action.review.aggregate",
           "aggregate and validate goal review results",
         ),
-        () =>
-          aggregateReview(
-            context,
-            config,
-            files,
-            goals,
-            conversation.snapshot.digest,
-            preparedContextFiles.identity,
-            reviewBriefingDigest(context, briefing),
-          ),
+        () => aggregate(),
       );
+      const verifyDescriptor = actionDescriptor(
+        "review",
+        "action.review.verify",
+        "independently verify findings before publication",
+      );
+      if (config.verifyFindings === true) {
+        const candidates = verificationCandidates(review).candidates.length;
+        ({ review } = await diagnostics.withSpan(
+          verifyDescriptor,
+          () =>
+            verifyReviewFindings({
+              context,
+              config,
+              review,
+              aggregate,
+              secrets,
+              cwd: workspace,
+              queryAgent: dependencies.queryAgent,
+              abortController,
+              runVerifiers: dependencies.runFindingVerifiers,
+            }),
+          { enabled: true, candidates },
+        ));
+        throwIfAborted(signal);
+      } else diagnostics.start(verifyDescriptor, { enabled: false }).skipped({ enabled: false });
       if (config.interactWithPullRequest && review.omittedFindings.length > 0) {
         core.warning(
           `Published ${review.inlineFindings.length} verified inline finding${review.inlineFindings.length === 1 ? "" : "s"} and omitted ${review.omittedFindings.length} additional finding${review.omittedFindings.length === 1 ? "" : "s"} from the pull request review; the workflow summary retains every finding.`,
@@ -633,7 +649,7 @@ export async function runAction(
         }
         if (review.partial) {
           throw new Error(
-            "The review was written as a partial result, but one or more goals failed.",
+            "The review was written as a partial result because one or more goals failed or remain incomplete.",
           );
         }
         successDetails = { outcome: "completed", mode: "summary" };
@@ -701,17 +717,15 @@ export async function runAction(
           };
         }
       }
-      if (review.omittedFindings.length > 0) {
-        await diagnostics.withSpan(
-          actionDescriptor(
-            "publication",
-            "action.summary.write-overflow",
-            "write findings omitted from the interactive review to the workflow summary",
-          ),
-          () => dependencies.writeSummary(context, review, goals),
-        );
-        throwIfAborted(signal);
-      }
+      await diagnostics.withSpan(
+        actionDescriptor(
+          "publication",
+          "action.summary.write",
+          "write the interactive review result to the workflow summary",
+        ),
+        () => dependencies.writeSummary(context, review, goals),
+      );
+      throwIfAborted(signal);
       try {
         await diagnostics.withSpan(
           actionDescriptor(
@@ -762,7 +776,9 @@ export async function runAction(
         logLifecycleResult({ resolvedThreadIds, minimizedReviewIds });
       }
       if (review.partial)
-        throw new Error("The review was posted as a partial result, but one or more goals failed.");
+        throw new Error(
+          "The review was posted as a partial result because one or more goals failed or remain incomplete.",
+        );
       successDetails = { outcome: "completed", mode: "interactive" };
       return { skipped: false, review };
     } finally {
@@ -790,6 +806,7 @@ interface ActionDependencies {
   readonly runGoals: typeof runReviewGoals;
   readonly queryAgent?: ResolutionQuery;
   readonly runResolutionVerifiers?: typeof runResolutionVerifiers;
+  readonly runFindingVerifiers?: typeof runFindingVerifiers;
   readonly writeSummary: typeof writeRunSummary;
 }
 
@@ -807,6 +824,7 @@ const defaultActionDependencies: ActionDependencies = {
   readFiles: readPullRequestFilesFromCheckout,
   runGoals: runReviewGoals,
   runResolutionVerifiers,
+  runFindingVerifiers,
   writeSummary: writeRunSummary,
 };
 

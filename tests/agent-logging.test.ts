@@ -1,12 +1,137 @@
+import { DiagnosticLogger } from "../src/lib/diagnostics.js";
 import {
   agentInternals,
   assert,
+  execFileAsync,
   test,
   type PullRequestContext,
   type SDKActiveGoalMessage,
   type SDKMessage,
   type SDKUserMessage,
 } from "./agent-test-helpers.js";
+import { acceptedSubmissionResult } from "../src/runtime/review-submission.js";
+import type { GoalSubmission } from "../src/lib/types.js";
+import { writeReviewDiagnostic } from "../src/runtime/review-diagnostics.js";
+
+test("review diagnostics preserve complete host records while redacting secrets and excluding source bodies", () => {
+  const secret = "SYNTHETIC-REVIEW-SECRET";
+  const lines: string[] = [];
+  const paths = Array.from(
+    { length: 100 },
+    (_, index) => `src/${index}-${"x".repeat(150)}-${secret}\n::warning::path.ts`,
+  );
+  writeReviewDiagnostic(
+    0,
+    "review-result",
+    {
+      elapsedMs: 500,
+      status: "incomplete",
+      reviewComplete: false,
+      tokenAccountingComplete: true,
+      missingPaths: paths,
+      limitations: [{ paths: [], reason: `Cannot finish ${secret}` }],
+      content: "UNLOGGED_SOURCE_BODY",
+      headers: { Authorization: "UNLOGGED_AUTHORIZATION" },
+    },
+    [secret],
+    (line) => {
+      lines.push(line);
+    },
+  );
+  assert.ok(lines.length > 1);
+  assert.ok(
+    lines.every(
+      (line) =>
+        line.length < 8_200 &&
+        !line.includes(secret) &&
+        !line.includes("UNLOGGED") &&
+        !line.includes("\n"),
+    ),
+  );
+  const record = JSON.parse(lines.map((line) => line.slice(line.indexOf(": ") + 2)).join("")) as {
+    missingPaths: string[];
+    limitations: { reason: string }[];
+    reviewComplete: boolean;
+    tokenAccountingComplete: boolean;
+    content?: unknown;
+    headers?: unknown;
+  };
+  assert.equal(record.missingPaths.length, paths.length);
+  assert.ok(record.missingPaths.every((path) => path.includes("[REDACTED]")));
+  assert.equal(record.limitations[0]?.reason, "Cannot finish [REDACTED]");
+  assert.equal(record.content, undefined);
+  assert.equal(record.headers, undefined);
+  assert.equal(record.reviewComplete, false);
+  assert.equal(record.tokenAccountingComplete, true);
+});
+
+test("retains findings and informational limitations while enforcing MCP health", () => {
+  const submission: GoalSubmission = {
+    summary: "Inspected changes with an optional verification caveat.",
+    findings: [
+      {
+        title: "Supported issue",
+        severity: "HIGH",
+        body: "The changed call drops the error.",
+        path: "src/change.ts",
+        line: 1,
+      },
+    ],
+    limitations: [
+      {
+        paths: ["src/other.ts"],
+        reason: "Optional external verification was unavailable.",
+      },
+    ],
+  };
+  const result = acceptedSubmissionResult(
+    "correctness",
+    submission,
+    { checked: true, failures: "" },
+    [],
+    true,
+  );
+  assert.equal(result.status, "completed");
+  assert.deepEqual(result.submission, submission);
+  assert.equal(result.error, undefined);
+
+  const mcpFailure = acceptedSubmissionResult(
+    "correctness",
+    submission,
+    { checked: true, failures: "security: unavailable" },
+    [],
+    true,
+  );
+  assert.equal(mcpFailure.status, "failed");
+  assert.deepEqual(mcpFailure.submission, submission);
+  assert.match(mcpFailure.error ?? "", /security: unavailable/u);
+});
+
+test("terminates backward secret scans at zero without exposing crossing secrets", async () => {
+  const moduleUrl = new URL("../src/runtime/agent-logging.js", import.meta.url).href;
+  const script = `
+    import { strict as assert } from "node:assert";
+    import { boundedAgentLogValue } from ${JSON.stringify(moduleUrl)};
+    const secret = "SYNTHETIC-SECRET";
+    for (const tail of ["Something unrelated", "SSSS unrelated", secret + " trailing"]) {
+      const value = boundedAgentLogValue({ padding: "x".repeat(1010), tail }, [secret]);
+      assert.match(value, /payload truncated/);
+      assert.ok(!value.includes(secret));
+    }
+    const longSecret = "S" + "q".repeat(1100);
+    assert.match(boundedAgentLogValue("Something unrelated ".repeat(100), [longSecret]), /Something/);
+    assert.equal(boundedAgentLogValue(longSecret + " suffix", [longSecret]), '"[REDACTED]" [1108 chars]');
+    const crossing = "prefix-" + longSecret;
+    assert.equal(boundedAgentLogValue(crossing, [longSecret]), '"prefix-[REDACTED]" [1108 chars]');
+    assert.match(boundedAgentLogValue("the " + secret, [secret]), /\\[REDACTED\\]/);
+    console.log("completed");
+  `;
+  const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", script], {
+    timeout: 5_000,
+    killSignal: "SIGKILL",
+  });
+  assert.equal(stdout.trim(), "completed");
+});
 
 test("logs assistant, agent-tool, and MCP events with bounded redacted payloads", () => {
   const secret = "mcp-header-secret";
@@ -737,4 +862,54 @@ test("records successful compaction and minimal lifecycle messages", () => {
   assert.equal(state.compactionSuccesses, 1);
   assert.equal(state.turnResults, 1);
   assert.match(lines.join("\n"), /compaction-result details:.*"result":"success"/u);
+});
+
+test("shared secret matching preserves both diagnostic consumers' token boundaries", (t) => {
+  const cases = [
+    { value: "a data a1 /a/", secrets: ["", "a"], expected: "[REDACTED] data a1 /[REDACTED]/" },
+    {
+      value: "token-value token",
+      secrets: ["token", "token-value"],
+      expected: "[REDACTED] [REDACTED]",
+    },
+    { value: "abc abcdef xabc", secrets: ["abc"], expected: "[REDACTED] abcdef xabc" },
+    { value: "a.b [a.b]", secrets: ["a.b"], expected: "[REDACTED] [[REDACTED]]" },
+    { value: "éaé 🙂a🙂", secrets: ["a"], expected: "é[REDACTED]é 🙂[REDACTED]🙂" },
+    { value: "xabcdefghy", secrets: ["abcdefgh"], expected: "x[REDACTED]y" },
+    { value: "safe", secrets: ["", ""], expected: "safe" },
+  ];
+  for (const { value, secrets, expected } of cases) {
+    const diagnostics: string[] = [];
+    const logger = new DiagnosticLogger({
+      component: "consumer",
+      secrets,
+      write: (line) => diagnostics.push(line),
+    });
+    logger.event(
+      "test",
+      { phase: "review", operation: "keep-operation", purpose: "redaction parity" },
+      "success",
+      "keep-id",
+      { reason: value },
+    );
+    const record = JSON.parse(
+      String(diagnostics[0]).slice(String(diagnostics[0]).indexOf("{")),
+    ) as { operation_id: string; details: { reason: string } };
+    assert.equal(record.operation_id, "keep-id");
+    assert.equal(record.details.reason, expected);
+    const agent: string[] = [];
+    writeReviewDiagnostic(
+      0,
+      "review-result",
+      { status: "completed", reason: value },
+      secrets,
+      (line) => agent.push(line),
+    );
+    const details = JSON.parse(
+      agent.map((line) => line.slice(line.indexOf(": ") + 2)).join(""),
+    ) as { status: string; reason: string };
+    assert.equal(details.status, "completed");
+    assert.equal(details.reason, expected);
+    if (value === "token-value token") t.diagnostic([...diagnostics, ...agent].join("\n"));
+  }
 });

@@ -1,3 +1,18 @@
+import { createRepositoryDiscoveryTools } from "../src/runtime/repository-discovery-tools.js";
+import { RepositorySnapshot } from "../src/runtime/repository-snapshot.js";
+import {
+  createReviewSourceTools,
+  createReviewStateTool,
+  createReviewThreadTool,
+} from "../src/runtime/review-context-tools.js";
+import {
+  ReviewEvidenceLedger,
+  reviewInspection,
+  toolResponseDocument,
+} from "../src/runtime/review-assessment.js";
+import { ReviewSubmissionRecovery } from "../src/runtime/review-submission.js";
+import { writeReviewDiagnostic } from "../src/runtime/review-diagnostics.js";
+import { ReviewQueryReaderStore } from "../src/runtime/review-context-tools.js";
 import {
   access,
   agentInternals,
@@ -7,11 +22,20 @@ import {
   emptyConversation,
   git,
   join,
+  makeDiffFromSnapshots,
+  makeExistingCommitRepository,
   makeRepository,
+  fakeAgentQuery,
+  reviewConfig,
+  runReviewGoals,
+  runReviewGoalWithEmptyGuidance as runReviewGoal,
+  type ReviewConfig,
+  type SDKResultMessage,
   mkdir,
   mkdtemp,
   readCompleteDiff,
   readFile,
+  readdir,
   rm,
   stat,
   streamGitToFile,
@@ -24,6 +48,13 @@ import {
   type ReviewConversationSnapshot,
   writeFile,
 } from "./agent-test-helpers.js";
+import { reviewProtocolQuery } from "./review-protocol-test-helpers.js";
+import { dirname } from "node:path";
+import { readPullRequestFilesFromSnapshots } from "../src/lib/git-changed-files.js";
+import {
+  MODEL_TOOL_RESULT_BYTES,
+  toolResultSerializedBytes,
+} from "../src/runtime/agent-review-tools.js";
 
 test("streams a complete diff larger than the former character budget", async (t) => {
   const repository = await makeRepository(t, async (root) => {
@@ -31,9 +62,10 @@ test("streams a complete diff larger than the former character budget", async (t
     await writeFile(join(root, "review.txt"), `${lines.join("\n")}\n`);
     await writeFile(join(root, "later.txt"), "final-file-content\n");
   });
-  const artifact = await agentInternals.createPullRequestDiff(
-    repository.context,
+  const artifact = await makeDiffFromSnapshots(
     repository.root,
+    repository.baseSha,
+    repository.headSha,
     repository.temporaryRoot,
   );
   try {
@@ -54,6 +86,44 @@ test("streams a complete diff larger than the former character budget", async (t
     await artifact.cleanup();
     await assert.rejects(access(artifactPath));
   }
+});
+
+test("sizes continuation pages with the metadata returned for a selected diff", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "ai-pr-reviewer-diff-cursor-metadata-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const path = join(root, "diff.txt");
+  const content = `${Array.from({ length: 140 }, (_, index) => `${index}-${"x".repeat(460)}`).join("\n")}\n`;
+  await writeFile(path, content);
+  const selectedPaths = Array.from({ length: 6 }, (_, index) => `${index}/${"p".repeat(3_500)}`);
+  const metadata = {
+    mergeBaseSha: "a".repeat(40),
+    headSha: "b".repeat(40),
+    paths: selectedPaths,
+  };
+  const store = new ReviewQueryReaderStore(() => undefined);
+  t.after(() => Promise.all(store.cleanupOperations()).then(() => undefined));
+  const { cursor } = store.createSource(
+    { path, sizeBytes: Buffer.byteLength(content), cleanup: () => Promise.resolve() },
+    "diff",
+    metadata,
+  );
+  let received = "";
+  while (true) {
+    const result = await store.readPage(cursor, "diff", { paths: selectedPaths });
+    assert.equal(result.isError, undefined);
+    const textBlock = result.content[0];
+    assert.ok(textBlock?.type === "text");
+    assert.ok(Buffer.byteLength(JSON.stringify(result), "utf8") <= MODEL_TOOL_RESULT_BYTES);
+    const page = JSON.parse(textBlock.text) as {
+      readonly content: string;
+      readonly done: boolean;
+      readonly nextCursor?: string;
+    };
+    received += page.content;
+    if (page.done) break;
+    assert.equal(page.nextCursor, cursor);
+  }
+  assert.equal(received, content);
 });
 
 test("preserves Git stream failures and cleans conflicting outputs", async (t) => {
@@ -108,9 +178,10 @@ test("ignores pull-request diff attributes while omitting binary contents", asyn
       await writeFile(join(root, "binary.bin"), Buffer.from([0, 1, 2, 3]));
     },
   );
-  const artifact = await agentInternals.createPullRequestDiff(
-    repository.context,
+  const artifact = await makeDiffFromSnapshots(
     repository.root,
+    repository.baseSha,
+    repository.headSha,
     repository.temporaryRoot,
   );
   try {
@@ -125,9 +196,7 @@ test("ignores pull-request diff attributes while omitting binary contents", asyn
 });
 
 test("returns one completed page for an empty diff", async (t) => {
-  const repository = await makeRepository(t, async (root) => {
-    await writeFile(join(root, "review.txt"), "head\n");
-  });
+  const repository = await makeExistingCommitRepository(t);
   const artifact = await agentInternals.createPullRequestDiff(
     { ...repository.context, baseSha: repository.headSha },
     repository.root,
@@ -201,6 +270,7 @@ test("pages the review briefing on UTF-8 boundaries and bounds serialized output
   const issueBody = `ISSUE-${"界".repeat(8_000)}-END`;
   const briefing: ReviewBriefing = {
     linkedIssueReferencesTruncated: false,
+    unavailableLinkedIssues: [{ number: 8, status: 403 }],
     linkedIssues: [
       {
         number: 7,
@@ -289,6 +359,12 @@ test("pages the review briefing on UTF-8 boundaries and bounds serialized output
     .filter((record) => record.kind === "linked_issue")
     .sort((left, right) => Number(left.bodyPart ?? 0) - Number(right.bodyPart ?? 0));
   assert.equal(issueParts.map((record) => record.body).join(""), issueBody);
+  const issueIndex = pages
+    .flatMap((page) => page.records)
+    .find((record) => record.kind === "linked_issue_index");
+  assert.ok(issueIndex);
+  assert.equal(issueIndex.count, 1);
+  assert.deepEqual(issueIndex.unavailableLinkedIssues, [{ number: 8, status: 403 }]);
   const discussion = pages
     .flatMap((page) => page.records)
     .find((record) => record.kind === "discussion_index" && record.id === 4);
@@ -303,7 +379,12 @@ test("pages the review briefing on UTF-8 boundaries and bounds serialized output
     pages.flatMap((page) => page.records).some((record) => JSON.stringify(record).includes("�")),
     false,
   );
-  assert.deepEqual(reader.readNext(), { page: pages.length, records: [], done: true });
+  assert.deepEqual(reader.readNext(), {
+    page: pages.length,
+    totalPages: pages.length,
+    records: [],
+    done: true,
+  });
 
   const contextWithoutBody = { ...context };
   delete contextWithoutBody.body;
@@ -313,7 +394,9 @@ test("pages the review briefing on UTF-8 boundaries and bounds serialized output
     emptyConversation,
     { linkedIssues: [], linkedIssueReferencesTruncated: false },
   );
-  assert.equal(missingBodyReader.readNext().records[0]?.body, "");
+  const missingBodyPage = missingBodyReader.readNext();
+  assert.equal(missingBodyPage.records[0]?.body, "");
+  assert.equal(Object.hasOwn(missingBodyPage.records[1] ?? {}, "unavailableLinkedIssues"), false);
 
   const quotedReader = new agentInternals.ReviewBriefingReader(
     { ...context, body: `QUOTE-${'"\\'.repeat(5_000)}-END` },
@@ -439,9 +522,10 @@ test("includes deletions and renames in the fenced Git diff", async (t) => {
       await writeFile(join(root, "old-name.txt"), "renamed content\n");
     },
   );
-  const artifact = await agentInternals.createPullRequestDiff(
-    repository.context,
+  const artifact = await makeDiffFromSnapshots(
     repository.root,
+    repository.baseSha,
+    repository.headSha,
     repository.temporaryRoot,
   );
   try {
@@ -455,9 +539,7 @@ test("includes deletions and renames in the fenced Git diff", async (t) => {
 });
 
 test("rejects non-full and unavailable commit SHAs", async (t) => {
-  const repository = await makeRepository(t, async (root) => {
-    await writeFile(join(root, "review.txt"), "head\n");
-  });
+  const repository = await makeExistingCommitRepository(t);
   await assert.rejects(
     agentInternals.createPullRequestDiff(
       { ...repository.context, baseSha: repository.baseSha.slice(0, 12) },
@@ -493,4 +575,392 @@ test("changed-file prompt contains metadata without REST patches", () => {
   assert.match(prompt, /path="src\/new\.ts"/u);
   assert.match(prompt, /previousPath="src\/old\.ts"/u);
   assert.equal(prompt.includes("secret patch text"), false);
+});
+
+test("handles sparse goal arrays without leaking the shared diff", async (t) => {
+  const repository = await makeExistingCommitRepository(t);
+  const prompts = new Array<ReviewConfig["reviewPrompts"][number]>(1);
+  const { goals: results } = await runReviewGoals(
+    repository.context,
+    [],
+    emptyConversation,
+    reviewConfig({ reviewPrompts: prompts }),
+    [[]],
+    repository.root,
+    fakeAgentQuery({
+      submission: () => ({
+        limitations: [],
+        summary: "unused",
+        findings: [],
+      }),
+    }),
+  );
+  assert.deepEqual(results, [
+    {
+      prompt: "",
+      status: "failed",
+      error: "Worker did not return a result.",
+    },
+  ]);
+  assert.deepEqual(await readdir(repository.temporaryRoot), []);
+});
+
+test("bounds selected-diff metadata before creating a query and resumes the largest accepted selection", async (t) => {
+  const prefix = `${"p".repeat(220)}/${"q".repeat(200)}`;
+  const paths = Array.from({ length: 24 }, (_, index) => `${prefix}/file-${index}.ts`);
+  const metadataBytes = (selection: string[]) =>
+    2 *
+    toolResultSerializedBytes(
+      JSON.stringify({
+        mergeBaseSha: "a".repeat(40),
+        headSha: "b".repeat(40),
+        paths: selection,
+      }),
+    );
+  let tail = "last.ts";
+  for (;;) {
+    const next = (tail.split("/").at(-1)?.length ?? 0) === 200 ? `${tail}/x` : `${tail}x`;
+    if (metadataBytes([...paths, next]) > MODEL_TOOL_RESULT_BYTES - 1_024) break;
+    tail = next;
+  }
+  paths.push(tail);
+  const oversized = [...paths.slice(0, -1), `${tail}xx`];
+  assert.ok(metadataBytes(paths) <= MODEL_TOOL_RESULT_BYTES - 1_024);
+  assert.ok(metadataBytes(oversized) > MODEL_TOOL_RESULT_BYTES - 1_024);
+  const repository = await makeRepository(t, async (root) => {
+    for (const path of paths) {
+      await mkdir(dirname(join(root, path)), { recursive: true });
+      await writeFile(join(root, path), "changed\n".repeat(200));
+    }
+  });
+  const files = await readPullRequestFilesFromSnapshots(
+    repository.context,
+    repository.root,
+    repository.baseSha,
+  );
+  const diff = await makeDiffFromSnapshots(
+    repository.root,
+    repository.baseSha,
+    repository.headSha,
+    repository.temporaryRoot,
+  );
+  t.after(() => diff.cleanup());
+  const result = await runReviewGoal(
+    "check",
+    0,
+    repository.context,
+    files,
+    emptyConversation,
+    reviewConfig(),
+    diff,
+    repository.root,
+    reviewProtocolQuery(async function* (protocol) {
+      const document = (response: { content: readonly { text?: string }[] }) =>
+        JSON.parse(response.content[0]?.text ?? "{}") as Record<string, unknown>;
+      let briefingDone = false;
+      while (!briefingDone)
+        briefingDone = document(yield* protocol.call("read_review_briefing", {})).done === true;
+      const rejected = yield* protocol.call("read_pr_diff", { paths: oversized });
+      assert.equal(rejected.isError, true);
+      assert.match(JSON.stringify(rejected), /request fewer paths/u);
+      const rejectedState = document(yield* protocol.call("read_review_state", {}));
+      assert.doesNotMatch(JSON.stringify(rejectedState.records), /"cursor":/u);
+      const firstResult = yield* protocol.call("read_pr_diff", { paths });
+      assert.equal(firstResult.isError, undefined);
+      const first = document(firstResult);
+      assert.equal(first.done, false);
+      const stateResult = yield* protocol.call("read_review_state", {});
+      assert.ok(Buffer.byteLength(JSON.stringify(stateResult)) <= MODEL_TOOL_RESULT_BYTES);
+      const state = document(stateResult);
+      const next = (
+        state.records as { kind: string; tool: string; arguments: Record<string, unknown> }[]
+      )[0];
+      assert.ok(next);
+      assert.equal(next.kind, "next_call");
+      assert.deepEqual(next.arguments, { paths, cursor: first.nextCursor });
+      const resumed = document(yield* protocol.call(next.tool, next.arguments));
+      assert.equal(resumed.page, 2);
+      const accepted = yield* protocol.call("submit_review", {
+        summary: "Incomplete",
+        findings: [],
+        limitations: [{ paths: [], reason: "The remaining changes were not inspected." }],
+      });
+      assert.equal(accepted.isError, true);
+      yield {
+        type: "result",
+        subtype: "error_max_turns",
+        errors: ["error_max_turns"],
+        num_turns: 2,
+        modelUsage: {},
+      } as SDKResultMessage;
+    }),
+  );
+  assert.equal(result.status, "incomplete", result.error ?? "");
+});
+
+test("real discovery cursors recover their original tools and never satisfy inspection", async (t) => {
+  const repository = await makeRepository(t, async (root) => {
+    await Promise.all(
+      Array.from({ length: 140 }, (_, index) =>
+        writeFile(join(root, `${index}-${"p".repeat(170)}.txt`), "matching line\n".repeat(3)),
+      ),
+    );
+  });
+  const files = await readPullRequestFilesFromSnapshots(
+    repository.context,
+    repository.root,
+    repository.baseSha,
+  );
+  const snapshot = new RepositorySnapshot(
+    repository.root,
+    repository.baseSha,
+    repository.headSha,
+    repository.baseSha,
+    files,
+    undefined,
+    repository.temporaryRoot,
+  );
+  const readers = new ReviewQueryReaderStore(() => undefined);
+  t.after(async () => {
+    await Promise.all(readers.cleanupOperations());
+    await snapshot.cleanup();
+  });
+  const ledger = new ReviewEvidenceLedger(repository.root);
+  const lines: string[] = [];
+  const state = createReviewStateTool({
+    signal: undefined,
+    isActive: () => true,
+    files: files.slice(0, 1),
+    headSha: repository.headSha,
+    mergeBaseSha: repository.baseSha,
+    briefingComplete: () => true,
+    ledger,
+    readers,
+    recovery: new ReviewSubmissionRecovery(),
+    gaps: () => [],
+    onSnapshot: (details) => {
+      writeReviewDiagnostic(0, "recovery-decision", details, [], (line) => lines.push(line));
+    },
+  });
+  const tools = createRepositoryDiscoveryTools({ snapshot, readers, isActive: () => true });
+  for (const name of ["list_repository_files", "search_repository"]) {
+    const tool = tools.find((tool) => tool.name === name);
+    assert.ok(tool);
+    const selector =
+      name === "list_repository_files"
+        ? { revision: "head" }
+        : { revision: "head", pattern: "matching", paths: [] };
+    let response = await tool.handler(selector);
+    let page = toolResponseDocument(response);
+    assert.ok(page);
+    assert.equal(page.done, false);
+    assert.equal(page.discoveryTool, undefined);
+    const cursor = String(page.nextCursor);
+    const expected = { tool: name, arguments: { ...selector, cursor } };
+    const mismatch = await tool.handler({ ...selector, revision: "base", cursor });
+    assert.equal(mismatch.isError, true);
+    assert.deepEqual(toolResponseDocument(mismatch)?.nextCall, expected);
+    const wrongKind = await readers.readPage(cursor, "diff");
+    assert.deepEqual(toolResponseDocument(wrongKind)?.nextCall, expected);
+    assert.deepEqual(readers.continuation(cursor), expected);
+    await state.handler({ paths: undefined, cursor: undefined });
+    const diagnostic = JSON.parse(
+      lines.map((line) => line.slice(line.indexOf(": ") + 2)).join(""),
+    ) as { snapshotId: string; optionalCalls: unknown[]; mergeBaseSha: string; headSha: string };
+    assert.ok(diagnostic.snapshotId);
+    assert.equal(diagnostic.headSha, repository.headSha);
+    assert.equal(diagnostic.mergeBaseSha, repository.baseSha);
+    assert.deepEqual(diagnostic.optionalCalls, [{ kind: "active_read", ...expected }]);
+    t.diagnostic(lines.join("\n"));
+    lines.length = 0;
+    let pages = 1;
+    let received = String(page.content);
+    for (;;) {
+      ledger.observeBatch([
+        {
+          tool_name: name,
+          tool_input: { ...selector, ...(pages === 1 ? {} : { cursor }) },
+          tool_use_id: `${name}-${pages}`,
+          tool_response: response,
+        },
+      ]);
+      assert.deepEqual(reviewInspection(files, ledger.issued).observedPaths, []);
+      assert.ok(Buffer.byteLength(JSON.stringify(response)) <= MODEL_TOOL_RESULT_BYTES);
+      if (page.done === true) break;
+      response = await tool.handler({ ...selector, cursor });
+      page = toolResponseDocument(response);
+      assert.ok(page);
+      assert.equal(page.page, ++pages);
+      received += String(page.content);
+    }
+    assert.ok(pages > 1);
+    assert.match(received, /139-ppp/u);
+    assert.equal(readers.has(cursor), false);
+    assert.equal(readers.continuation(cursor), undefined);
+    const expired = await tool.handler({ ...selector, cursor });
+    assert.equal(expired.isError, true);
+    assert.match(JSON.stringify(expired), /unknown, expired, or already complete/u);
+    assert.equal(toolResponseDocument(expired)?.nextCall, undefined);
+  }
+});
+
+test("first and continuation source pages share metadata, budgets, and one completion", async (t) => {
+  const content = 'changed-🙂-\u0001-"-\\\n'.repeat(3_000);
+  const repository = await makeRepository(t, (root) =>
+    writeFile(join(root, "review.txt"), content),
+  );
+  const files = await readPullRequestFilesFromSnapshots(
+    repository.context,
+    repository.root,
+    repository.baseSha,
+  );
+  const diff = await makeDiffFromSnapshots(
+    repository.root,
+    repository.baseSha,
+    repository.headSha,
+    repository.temporaryRoot,
+  );
+  const snapshot = new RepositorySnapshot(
+    repository.root,
+    repository.baseSha,
+    repository.headSha,
+    repository.baseSha,
+    files,
+    undefined,
+    repository.temporaryRoot,
+  );
+  const removed: string[] = [];
+  const readers = new ReviewQueryReaderStore((cursor) => removed.push(cursor));
+  t.after(async () => {
+    await Promise.all(readers.cleanupOperations());
+    await snapshot.cleanup();
+    await diff.cleanup();
+  });
+  const { diffTool, repositoryFileTool } = createReviewSourceTools({
+    signal: undefined,
+    isActive: () => true,
+    diff,
+    headSha: repository.headSha,
+    queryReaders: readers,
+    repositorySnapshot: snapshot,
+    ledger: new ReviewEvidenceLedger(repository.root, files),
+  });
+  for (const kind of ["diff", "repository_file"]) {
+    let result =
+      kind === "diff"
+        ? await diffTool.handler({ paths: ["review.txt"], cursor: undefined, remaining: undefined })
+        : await repositoryFileTool.handler({
+            revision: "head",
+            path: "review.txt",
+            cursor: undefined,
+          });
+    const first = toolResponseDocument(result);
+    assert.ok(first);
+    assert.equal(first.done, false);
+    if (kind === "repository_file") assert.equal(first.sizeBytes, Buffer.byteLength(content));
+    const cursor = String(first.nextCursor);
+    let page = first;
+    let pages = 1;
+    let received = "";
+    for (;;) {
+      assert.equal(result.isError, undefined);
+      assert.ok(Buffer.byteLength(JSON.stringify(result)) <= MODEL_TOOL_RESULT_BYTES);
+      assert.equal(page.headSha, repository.headSha);
+      assert.equal(page.mergeBaseSha, repository.baseSha);
+      received += String(page.content);
+      if (page.done === true) break;
+      assert.equal(readers.has(cursor), true);
+      result = await readers.readPage(
+        cursor,
+        kind === "diff" ? "diff" : "repository_file",
+        kind === "diff" ? { paths: ["review.txt"] } : { revision: "head", path: "review.txt" },
+      );
+      const nextPage = toolResponseDocument(result);
+      assert.ok(nextPage);
+      page = nextPage;
+      assert.equal(page.page, ++pages);
+    }
+    if (kind === "repository_file") assert.equal(received, content);
+    else assert.match(received, /changed-🙂/u);
+    assert.equal(received.includes("�"), false);
+    assert.equal(readers.has(cursor), false);
+    await readers.finish(cursor);
+    assert.equal(removed.filter((entry) => entry === cursor).length, 1);
+  }
+});
+
+test("thread first and final pages account for progress and complete exactly once", async (t) => {
+  const paths = new Set<string>();
+  const threads = new Set<number>();
+  const removed: string[] = [];
+  const readers = new ReviewQueryReaderStore((cursor) => removed.push(cursor));
+  t.after(() => Promise.all(readers.cleanupOperations()));
+  const delivered: number[] = [];
+  const body = 'discussion-🙂-\u0001-"-\\\n'.repeat(2_000);
+  const tool = createReviewThreadTool({
+    signal: undefined,
+    isActive: () => true,
+    conversation: {
+      digest: "thread-fixture",
+      entries: [
+        {
+          kind: "inline_thread",
+          id: 7,
+          path: "review.txt",
+          rootAvailable: true,
+          createdAt: "fixture",
+          isResolved: false,
+          isOutdated: false,
+          messages: [
+            { id: 7, authorRole: "human", createdAt: "fixture", updatedAt: "fixture", body },
+          ],
+        },
+      ],
+    },
+    queryReaders: readers,
+    discussionPathScope: (path) => path,
+    discussionReadPaths: paths,
+    discussionReadThreadIds: threads,
+    discussionQueryCursors: new Map(),
+    queryReaderDiscussionKeys: new Map(),
+    onPage: (_selector, page) => delivered.push(page),
+  });
+  let response = await tool.handler({ id: 7, path: undefined, cursor: undefined });
+  let page = toolResponseDocument(response);
+  assert.ok(page);
+  assert.equal(page.done, false);
+  assert.deepEqual(delivered, [1]);
+  assert.equal(threads.has(7), false);
+  const cursor = String(page.nextCursor);
+  const mismatch = await tool.handler({ id: 8, path: undefined, cursor });
+  assert.equal(mismatch.isError, true);
+  assert.deepEqual(delivered, [1]);
+  let received = String(page.content);
+  while (page.done !== true) {
+    response = await tool.handler({ id: 7, path: undefined, cursor });
+    assert.ok(Buffer.byteLength(JSON.stringify(response)) <= MODEL_TOOL_RESULT_BYTES);
+    page = toolResponseDocument(response);
+    assert.ok(page);
+    received += String(page.content);
+    if (page.done !== true) assert.equal(threads.has(7), false);
+  }
+  assert.ok(delivered.length > 1);
+  assert.deepEqual(
+    delivered,
+    Array.from({ length: delivered.length }, (_, index) => index + 1),
+  );
+  assert.equal(threads.has(7), true);
+  const parsed = JSON.parse(received) as { entries: { messages: { body: string }[] }[] };
+  assert.equal(parsed.entries[0]?.messages[0]?.body, body);
+  await readers.finish(cursor);
+  assert.deepEqual(removed, [cursor]);
+  const complete: number[] = [];
+  const small = readers.createString("small", { selector: { id: 9 } }, () => complete.push(9));
+  assert.equal(
+    toolResponseDocument(await readers.readPage(small.cursor, "thread", { selector: { id: 9 } }))
+      ?.done,
+    true,
+  );
+  await readers.finish(small.cursor);
+  assert.deepEqual(complete, [9]);
 });

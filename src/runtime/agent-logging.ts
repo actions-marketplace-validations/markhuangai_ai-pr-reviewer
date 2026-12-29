@@ -1,11 +1,14 @@
 import * as core from "@actions/core";
+import { redact as redactAgentLog } from "../lib/redaction.js";
+
+export { redactAgentLog };
 import type {
   SDKActiveGoalMessage,
   SDKMessage,
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
 
-import type { GoalResult, GoalSubmission, ReviewModelUsage } from "../lib/types.js";
+import type { GoalResult, ReviewModelUsage } from "../lib/types.js";
 
 const MAX_AGENT_LOG_PREVIEW_LENGTH = 200;
 const MAX_AGENT_LOG_CHUNK_LENGTH = 8_000;
@@ -34,13 +37,13 @@ export async function readAcceptedSubmissionMcpFailures(
   mcpServerStatus: () => Promise<readonly McpServerStatusRecord[]>,
   configuredMcpNames: ReadonlySet<string>,
 ): Promise<readonly string[]> {
-  return (await mcpServerStatus())
-    .filter(
-      (status) =>
-        configuredMcpNames.has(status.name) &&
-        (status.status === "failed" || status.status === "needs-auth"),
-    )
-    .map((status) => `${status.name}: ${status.error ?? status.status}`);
+  const statuses = await mcpServerStatus();
+  return [...configuredMcpNames].flatMap((name) => {
+    const status = statuses.find((entry) => entry.name === name);
+    return status?.status === "connected"
+      ? []
+      : [`${name}: ${status?.error ?? status?.status ?? "status unavailable"}`];
+  });
 }
 
 export async function readAcceptedSubmissionMcpStatus(
@@ -69,31 +72,6 @@ export async function readAcceptedSubmissionMcpStatus(
   }
 }
 
-export function acceptedSubmissionResult(
-  goal: string,
-  submission: GoalSubmission,
-  status: AcceptedSubmissionMcpStatus,
-  models: readonly ReviewModelUsage[],
-  tokenAccountingComplete: boolean,
-): GoalResult {
-  const error =
-    status.error === undefined
-      ? status.failures.length === 0
-        ? undefined
-        : `Configured MCP server failure: ${status.failures}`
-      : `Configured MCP server status check failed: ${status.error}`;
-  return withTokenUsage(
-    {
-      prompt: goal,
-      status: error === undefined ? "completed" : "failed",
-      submission,
-      ...(error === undefined ? {} : { error }),
-    },
-    models,
-    tokenAccountingComplete,
-  );
-}
-
 export function acceptedSubmissionDetails(
   recovery: number,
   terminalSdkResult: boolean,
@@ -112,25 +90,6 @@ export function acceptedSubmissionDetails(
     ...(status.error === undefined ? {} : { mcp_status_error: status.error }),
     token_accounting_complete: tokenAccountingComplete,
   };
-}
-
-function redactAgentLogSecret(value: string, secret: string): string {
-  if (secret.length < 8 && /^[A-Za-z0-9]+$/u.test(secret)) {
-    const pattern = new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(secret)}(?![A-Za-z0-9])`, "gu");
-    return value.replace(pattern, "[REDACTED]");
-  }
-  return value.split(secret).join("[REDACTED]");
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-}
-
-export function redactAgentLog(value: string, secrets: readonly string[]): string {
-  return secrets
-    .filter((secret) => secret.length > 0)
-    .sort((left, right) => right.length - left.length)
-    .reduce((result, secret) => redactAgentLogSecret(result, secret), value);
 }
 
 function projectCompleteAgentLogValue(
@@ -216,7 +175,7 @@ function redactBoundedAgentLogString(
           crossingSecretStart = Math.min(crossingSecretStart, start);
           break;
         }
-        start = prefix.lastIndexOf(firstCharacter, start - 1);
+        start = start === 0 ? -1 : prefix.lastIndexOf(firstCharacter, start - 1);
       }
     }
   }
@@ -492,7 +451,7 @@ export function writeAgentMonitorEvent(
     goalIndex,
     secrets,
     (safeWrite) => {
-      writeAgentLifecycleLog(goalIndex, event, details, secrets, safeWrite);
+      writeCompleteAgentLog(goalIndex, "session", event, "details", details, secrets, safeWrite);
     },
     write,
   );
@@ -648,6 +607,9 @@ export function logAgentLifecycleMessage(
         duration_api_ms: message.duration_api_ms,
         stop_reason: message.stop_reason,
         is_error: message.is_error,
+        ...(message.subtype === "success" && message.api_error_status !== undefined
+          ? { api_error_status: message.api_error_status }
+          : {}),
       },
       secrets,
       write,

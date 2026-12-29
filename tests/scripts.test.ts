@@ -1,4 +1,7 @@
 import { strict as assert } from "node:assert";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
@@ -54,6 +57,7 @@ test("copies bootstrap files, lists archive entries, normalizes modes, and write
   await writeFile(join(source, "lib/bootstrap/archive.js"), "archive\n");
   await writeFile(join(source, "lib/bootstrap/cancellation.js"), "cancellation\n");
   await writeFile(join(source, "lib/diagnostics.js"), "diagnostics\n");
+  await writeFile(join(source, "lib/redaction.js"), "redaction\n");
   await writeFile(join(source, "lib/bootstrap/version.js"), "version\n");
   await copyBootstrap(source, destination);
   assert.equal(await readFile(join(destination, "bootstrap.js"), "utf8"), "bootstrap\n");
@@ -63,6 +67,8 @@ test("copies bootstrap files, lists archive entries, normalizes modes, and write
     "cancellation\n",
   );
   assert.equal(await readFile(join(destination, "lib/diagnostics.js"), "utf8"), "diagnostics\n");
+
+  assert.equal(await readFile(join(destination, "lib/redaction.js"), "utf8"), "redaction\n");
 
   const archiveRoot = join(root, "archive");
   await mkdir(join(archiveRoot, "nested"), { recursive: true });
@@ -168,8 +174,100 @@ test("checks package ages through a local registry and reports every invalid ent
   assert.deepEqual(await checkPackageAgeFile(lockPath, now, registry), {
     checked: 0,
     failures: [],
+    exceptions: [],
   });
   await assert.rejects(checkPackageAge({}), /no packages mapping/u);
+});
+
+test("limits the approved package-age exception to its artifact and publication window", async (t) => {
+  const candidate: {
+    name: string;
+    version: string;
+    integrity: string;
+    published: unknown;
+    now: number;
+  } = {
+    name: "body-parser",
+    version: "2.4.0",
+    integrity:
+      "sha512-Ifk1KcLrxaGt1occQagQNFNNOqRt1LFuehEnHHzB8Z6cRgIxRU1TBaiIsUiCdA+gy5PL7Y1IX31DNKkRmxtXjQ==",
+    published: "2026-10-22T11:39:38.614Z",
+    now: Date.parse("2026-10-24T12:00:00.000Z"),
+  };
+  let version = candidate.version;
+  let published = candidate.published;
+  let requests = 0;
+  const server = createServer((_request, response) => {
+    requests += 1;
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ time: { [version]: published } }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => closeServer(server));
+  const { port } = server.address() as AddressInfo;
+  const registry = `http://127.0.0.1:${port}`;
+  const cases: Array<[string, Partial<typeof candidate>, number, number]> = [
+    ["approved security fix", {}, 0, 1],
+    ["another package", { name: "unrelated" }, 1, 0],
+    ["another version", { version: "2.4.1" }, 1, 0],
+    ["another artifact", { integrity: "sha512-other" }, 1, 0],
+    ["missing integrity", { integrity: "" }, 1, 0],
+    ["missing timestamp", { published: undefined }, 1, 0],
+    ["invalid timestamp", { published: "not-a-date" }, 1, 0],
+    ["changed publication", { published: "2026-10-23T11:39:38.614Z" }, 1, 0],
+    ["future publication", { now: Date.parse("2026-10-22T00:00:00.000Z") }, 1, 0],
+    ["normal quarantine boundary", { now: Date.parse("2026-10-29T11:39:38.614Z") }, 0, 0],
+  ];
+  for (const [name, overrides, failures, exceptions] of cases) {
+    await t.test(name, async () => {
+      const input = { ...candidate, ...overrides };
+      version = input.version;
+      published = input.published;
+      const result = await checkPackageAge(
+        {
+          packages: {
+            [`node_modules/${input.name}`]: {
+              version,
+              resolved: "https://registry.test/package.tgz",
+              integrity: input.integrity,
+            },
+          },
+        },
+        input.now,
+        registry,
+      );
+      assert.equal(result.failures.length, failures);
+      assert.equal(result.exceptions.length, exceptions);
+      if (exceptions > 0) {
+        assert.ok(result.exceptions[0]?.includes("body-parser@2.4.0"));
+        assert.ok(result.exceptions[0]?.includes("GHSA-27r3-jxmh-p828"));
+      }
+    });
+  }
+
+  version = candidate.version;
+  published = candidate.published;
+  const entry = {
+    version,
+    resolved: "https://registry.test/package.tgz",
+    integrity: candidate.integrity,
+  };
+  const before = requests;
+  const result = await checkPackageAge(
+    {
+      packages: {
+        "node_modules/body-parser": entry,
+        "node_modules/nested/node_modules/body-parser": { ...entry, integrity: "sha512-other" },
+        "node_modules/other/node_modules/body-parser": entry,
+      },
+    },
+    candidate.now,
+    registry,
+  );
+  assert.equal(result.checked, 1);
+  assert.equal(requests - before, 1);
+  assert.equal(result.failures.length, 1);
+  assert.equal(result.exceptions.length, 1);
 });
 
 test("fails package-age checks when the registry request fails", async (t) => {
@@ -216,6 +314,23 @@ async function createRuntimeFixture(root: string): Promise<void> {
     join(root, "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/package.json"),
     JSON.stringify({ version: "1.2.3", os: ["linux"], cpu: ["x64"], libc: ["glibc"] }),
   );
+  await mkdir(join(root, "node_modules/@openai/codex"), { recursive: true });
+  await mkdir(
+    join(root, "node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin"),
+    { recursive: true },
+  );
+  await writeFile(
+    join(root, "node_modules/@openai/codex/package.json"),
+    JSON.stringify({ version: "0.160.1" }),
+  );
+  await writeFile(
+    join(root, "node_modules/@openai/codex-linux-x64/package.json"),
+    JSON.stringify({ version: "0.160.1-linux-x64", os: ["linux"], cpu: ["x64"] }),
+  );
+  await writeFile(
+    join(root, "node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex"),
+    "native fixture",
+  );
 }
 
 test("prepares a validated runtime bundle from real files", async (t) => {
@@ -243,6 +358,7 @@ test("prepares a validated runtime bundle from real files", async (t) => {
   assert.equal(manifest.stableTag, "v1.1.1");
   assert.equal(manifest.sdkVersion, "1.2.3");
   assert.equal(manifest.cliVersion, "4.5.6");
+  assert.equal(manifest.codexCliVersion, "0.160.1");
   assert.equal(
     await readFile(join(result.bundle, "lib/value.js"), "utf8"),
     "export const value = 1;\n",
@@ -377,4 +493,29 @@ test("runs the guarded runtime entry worker", async () => {
     return Promise.resolve();
   });
   assert.equal(calls, 1);
+});
+
+test("copied bootstrap imports standalone compiled dependencies and redacts real output", async (t) => {
+  const root = await temporaryDirectory("ai-pr-reviewer-standalone-bootstrap-");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await writeFile(join(root, "package.json"), '{"type":"module"}\n');
+  const destination = join(root, "dist");
+  await copyBootstrap(fileURLToPath(new URL("../src", import.meta.url)), destination);
+  const script = `
+    await import(${JSON.stringify(pathToFileURL(join(destination, "bootstrap.js")).href)});
+    const { DiagnosticLogger } = await import(${JSON.stringify(pathToFileURL(join(destination, "lib/diagnostics.js")).href)});
+    new DiagnosticLogger({component:"standalone",secrets:["fixture-secret"]}).event(
+      "verified", {phase:"bootstrap",operation:"import",purpose:"dependency closure"},
+      "success", "standalone-id", {reason:"fixture-secret safe-state"});
+  `;
+  const { stdout, stderr } = await promisify(execFile)(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    { cwd: root },
+  );
+  assert.equal(stderr, "");
+  assert.doesNotMatch(stdout, /fixture-secret/u);
+  assert.match(stdout, /\[REDACTED\] safe-state/u);
+  assert.match(stdout, /standalone-id/u);
+  t.diagnostic(stdout.trim());
 });

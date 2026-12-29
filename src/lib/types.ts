@@ -12,6 +12,8 @@ export function markdownFenceLength(value: string): number {
 
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 
+export type ReviewExecutor = "claude" | "codex";
+
 export type ReviewEvent = "APPROVE" | "COMMENT";
 
 export interface McpToolPolicy {
@@ -61,6 +63,7 @@ export interface ReviewGoal {
 }
 
 export interface ReviewConfig {
+  readonly executor?: ReviewExecutor;
   readonly githubToken: string;
   readonly aiBaseUrl: string;
   readonly aiSecret: string;
@@ -75,6 +78,9 @@ export interface ReviewConfig {
   readonly interactWithPullRequest: boolean;
   readonly pullRequestUrl?: string;
   readonly mcpServers: Readonly<Record<string, HttpMcpServer>>;
+  readonly reviewDeadlineMinutes?: number;
+  readonly reviewDeadlineAt?: number;
+  readonly verifyFindings?: boolean;
 }
 
 export interface PullRequestLocator {
@@ -110,6 +116,14 @@ export interface LinkedIssueSnapshot {
 export interface ReviewBriefing {
   readonly linkedIssues: readonly LinkedIssueSnapshot[];
   readonly linkedIssueReferencesTruncated: boolean;
+  readonly unavailableLinkedIssues?: readonly { readonly number: number; readonly status: 403 }[];
+  readonly repositoryGuidance?: readonly RepositoryGuidanceSnapshot[];
+}
+
+export interface RepositoryGuidanceSnapshot {
+  readonly path: string;
+  readonly revision: "base" | "head";
+  readonly content: string;
 }
 
 export interface ChangedFile {
@@ -134,17 +148,141 @@ export interface ReviewFinding {
   readonly confidence?: "high" | "medium" | "low";
 }
 
+export interface ReviewLimitation {
+  readonly paths: readonly string[];
+  readonly reason: string;
+}
+
+export interface ReviewFindingEvidence {
+  readonly evidenceRefs: readonly string[];
+  readonly countercheck: string;
+  readonly counterevidenceRefs: readonly string[];
+}
+
+export interface ReviewInspection {
+  readonly observedPaths: readonly string[];
+  readonly missingPaths: readonly string[];
+  readonly lineCoverage?: readonly ReviewFileLineCoverage[];
+}
+
+export type ReviewLineRange = readonly [start: number, endExclusive: number];
+
+export interface ReviewFileLineCoverage {
+  readonly path: string;
+  readonly addedLines: readonly ReviewLineRange[];
+  readonly deletedLines: readonly ReviewLineRange[];
+}
+
+export interface ReviewCoverage {
+  readonly files: readonly {
+    readonly path: string;
+    readonly linesRead: number;
+    readonly totalChanges: number;
+    readonly reviewersRead: number;
+  }[];
+  readonly linesRead: number;
+  readonly totalChanges: number;
+  readonly totalReviewerProfiles: number;
+  readonly trackedReviewerProfiles: number;
+}
+
+export interface ReviewSourceRange {
+  readonly paths: readonly string[];
+  readonly start: number;
+  readonly end: number;
+  readonly totalBytes: number;
+}
+
+export type ReviewEvidenceKind =
+  | "repository_diff"
+  | "repository_file"
+  | "repository_read"
+  | "repository_search"
+  | "repository_glob"
+  | "context_file"
+  | "conversation"
+  | "briefing"
+  | "external_tool";
+
+export type ReviewEvidenceStatus = "complete" | "partial" | "failed";
+
+export interface ReviewEvidenceBounds {
+  readonly byteStart?: number;
+  readonly byteEnd?: number;
+  readonly totalBytes?: number;
+  readonly offset?: number;
+  readonly limit?: number;
+  readonly headLimit?: number;
+  readonly pages?: string;
+  readonly truncated?: boolean;
+  readonly startLine?: number;
+  readonly numLines?: number;
+  readonly totalLines?: number;
+}
+
+export interface ReviewEvidenceReference {
+  readonly id: string;
+  readonly kind: ReviewEvidenceKind;
+  readonly status: ReviewEvidenceStatus;
+  readonly completedBy?: string;
+  readonly path?: string;
+  readonly paths?: readonly string[];
+  readonly revision?: "base" | "head";
+  readonly mergeBaseSha?: string;
+  readonly headSha?: string;
+  readonly changedPaths?: boolean;
+  readonly contentKind?: "text" | "binary" | "non_regular" | "missing";
+  readonly bounds?: ReviewEvidenceBounds;
+}
+
 export interface GoalSubmission {
   readonly summary: string;
   readonly findings: readonly ReviewFinding[];
+  readonly limitations: readonly ReviewLimitation[];
 }
 
 export interface GoalResult {
   readonly prompt: string;
-  readonly status: "completed" | "failed";
+  readonly status: "completed" | "incomplete" | "failed";
   readonly submission?: GoalSubmission;
+  readonly inspection?: ReviewInspection;
   readonly error?: string;
   readonly tokenUsage?: GoalTokenUsage;
+  readonly diagnostics?: {
+    readonly submissionAttempts: number;
+    readonly repairAttempts: number;
+    readonly evidenceReferences: number;
+    readonly rejectionCounts: Readonly<Record<string, number>>;
+    readonly termination: string;
+    readonly validationFailures?: number;
+    readonly freshnessRejections?: number;
+    readonly inspectionContinuations?: number;
+    readonly consecutiveNoProgress?: number;
+    readonly recoveryCycles?: number;
+    readonly uniqueSourceBytes?: number;
+    readonly repeatedSourceBytes?: number;
+    readonly providerRetries?: number;
+    readonly providerErrorStatus?: number;
+    readonly stallRecoveries?: number;
+  };
+}
+
+export interface DiscoveryResult {
+  readonly status: "completed" | "failed";
+  readonly error?: string;
+  readonly tokenUsage: GoalTokenUsage;
+  readonly diagnostics: {
+    readonly readCalls: number;
+    readonly deliveredBytes: number;
+    readonly elapsedMs: number;
+    readonly compactions: number;
+    readonly termination: string;
+  };
+}
+
+export interface ReviewGoalsResult {
+  readonly goals: readonly GoalResult[];
+  readonly discovery?: DiscoveryResult;
 }
 
 export interface TokenCounts {
@@ -172,6 +310,20 @@ export interface AggregatedFinding extends ReviewFinding {
   readonly locationVerified: boolean;
 }
 
+export interface WithheldFinding {
+  readonly severity: Severity;
+  readonly title: string;
+  readonly body: string;
+  readonly path: string;
+  readonly line: number;
+  readonly rationale: string;
+}
+
+export interface ReviewVerificationOutcome {
+  readonly withheld: readonly WithheldFinding[];
+  readonly tokenUsage: readonly GoalTokenUsage[];
+}
+
 export interface AggregatedReview {
   readonly marker: string;
   readonly summary: string;
@@ -182,6 +334,8 @@ export interface AggregatedReview {
   readonly partial: boolean;
   readonly allGoalsFailed: boolean;
   readonly tokenUsage: AggregatedTokenUsage;
+  readonly coverage: ReviewCoverage;
+  readonly withheldFindings?: readonly WithheldFinding[];
 }
 
 export interface PullRequestReviewComment {

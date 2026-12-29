@@ -5,7 +5,7 @@ import {
   goalContext,
   makeReviewDiff,
   reviewConfig,
-  runReviewGoal,
+  runReviewGoalWithEmptyGuidance as runReviewGoal,
   test,
   type ConversationMessage,
   type PullRequestContext,
@@ -128,16 +128,29 @@ test("requires the complete prior thread before accepting a located finding", as
     "Check the changed behavior.",
     0,
     goalContext,
-    [],
+    [
+      {
+        path: "src/change.ts",
+        status: "modified",
+        additions: 2,
+        deletions: 0,
+        changes: 2,
+        addedLines: new Set([4, 9]),
+      },
+    ],
     conversation,
     reviewConfig(),
     await makeReviewDiff(t),
     "/workspace/repository",
     fakeAgentQuery({
-      submission: {
+      submission: (evidenceRef) => ({
+        limitations: [],
         summary: "One issue",
         findings: [
           {
+            evidenceRefs: [evidenceRef],
+            countercheck: "Checked the relevant caller for a guard.",
+            counterevidenceRefs: [],
             title: "Still broken",
             severity: "HIGH",
             why: "The old guard no longer applies.",
@@ -146,7 +159,7 @@ test("requires the complete prior thread before accepting a located finding", as
             line: 4,
           },
         ],
-      },
+      }),
       skipConversationRead: true,
       assertUnreadThreadRejection: true,
       readThreadPath: "src/change.ts",
@@ -200,16 +213,29 @@ test("requires a path-scoped discussion read for sibling threads after an id-sco
     "Check the changed behavior.",
     0,
     goalContext,
-    [],
+    [
+      {
+        path: "src/change.ts",
+        status: "modified",
+        additions: 2,
+        deletions: 0,
+        changes: 2,
+        addedLines: new Set([4, 9]),
+      },
+    ],
     conversation,
     reviewConfig(),
     await makeReviewDiff(t),
     "/workspace/repository",
     fakeAgentQuery({
-      submission: {
+      submission: (evidenceRef) => ({
+        limitations: [],
         summary: "One issue",
         findings: [
           {
+            evidenceRefs: [evidenceRef],
+            countercheck: "Checked the relevant caller for a guard.",
+            counterevidenceRefs: [],
             title: "Still broken",
             severity: "HIGH",
             why: "The old guard no longer applies.",
@@ -218,7 +244,7 @@ test("requires a path-scoped discussion read for sibling threads after an id-sco
             line: 9,
           },
         ],
-      },
+      }),
       skipConversationRead: true,
       assertUnreadThreadRejection: true,
       assertUnreadThreadAfterId: true,
@@ -273,16 +299,29 @@ test("accepts a finding after reading its exact discussion thread by id", async 
     "Check the changed behavior.",
     0,
     goalContext,
-    [],
+    [
+      {
+        path: "src/change.ts",
+        status: "modified",
+        additions: 2,
+        deletions: 0,
+        changes: 2,
+        addedLines: new Set([4, 9]),
+      },
+    ],
     conversation,
     reviewConfig(),
     await makeReviewDiff(t),
     "/workspace/repository",
     fakeAgentQuery({
-      submission: {
+      submission: (evidenceRef) => ({
+        limitations: [],
         summary: "One issue",
         findings: [
           {
+            evidenceRefs: [evidenceRef],
+            countercheck: "Checked the relevant caller for a guard.",
+            counterevidenceRefs: [],
             title: "Still broken",
             severity: "HIGH",
             why: "The old guard no longer applies.",
@@ -291,7 +330,7 @@ test("accepts a finding after reading its exact discussion thread by id", async 
             line: 4,
           },
         ],
-      },
+      }),
       skipConversationRead: true,
       assertUnreadThreadRejection: true,
       readThreadId: 91,
@@ -346,13 +385,20 @@ test("matches discussion coverage across renamed paths", async (t) => {
     ],
     conversation,
     reviewConfig(),
-    await makeReviewDiff(t),
+    await makeReviewDiff(t, "diff --git a/src/old.ts b/src/new.ts\n+changed\n", [
+      "src/new.ts",
+      "src/old.ts",
+    ]),
     "/workspace/repository",
     fakeAgentQuery({
-      submission: {
+      submission: (evidenceRef) => ({
+        limitations: [],
         summary: "One issue",
         findings: [
           {
+            evidenceRefs: [evidenceRef],
+            countercheck: "Checked the relevant caller for a guard.",
+            counterevidenceRefs: [],
             title: "Still broken",
             severity: "HIGH",
             why: "The old guard no longer applies.",
@@ -361,7 +407,7 @@ test("matches discussion coverage across renamed paths", async (t) => {
             line: 4,
           },
         ],
-      },
+      }),
       skipConversationRead: true,
       assertUnreadThreadRejection: true,
       readThreadPath: "src/new.ts",
@@ -376,8 +422,12 @@ test("accepts exactly the four public finding severities", () => {
     assert.equal(
       agentInternals.submissionSchema.safeParse({
         summary: "finding",
+        limitations: [],
         findings: [
           {
+            evidenceRefs: ["ev-1"],
+            countercheck: "Checked the relevant caller for a guard.",
+            counterevidenceRefs: [],
             title: "Actionable defect",
             severity,
             why: "The defect breaks a supported path.",
@@ -393,8 +443,12 @@ test("accepts exactly the four public finding severities", () => {
     assert.equal(
       agentInternals.submissionSchema.safeParse({
         summary: "legacy finding",
+        limitations: [],
         findings: [
           {
+            evidenceRefs: ["ev-1"],
+            countercheck: "Checked the relevant caller for a guard.",
+            counterevidenceRefs: [],
             title: "Legacy severity",
             severity,
             why: "The defect breaks a supported path.",
@@ -410,18 +464,26 @@ test("accepts exactly the four public finding severities", () => {
 
 test("requires inline locations only for interactive submissions", () => {
   const finding = {
+    evidenceRefs: ["ev-1"],
+    countercheck: "Checked the relevant caller for a guard.",
+    counterevidenceRefs: [],
     title: "Actionable defect",
     severity: "HIGH" as const,
     why: "The defect breaks a supported path.",
     fix: "Use the validated value.",
   };
-  const unlocated = { summary: "finding", findings: [finding] };
+  const unlocated = {
+    summary: "finding",
+    findings: [finding],
+    limitations: [],
+  };
   assert.equal(agentInternals.submissionSchema.safeParse(unlocated).success, true);
   assert.equal(agentInternals.interactiveSubmissionSchema.safeParse(unlocated).success, false);
   assert.equal(
     agentInternals.interactiveSubmissionSchema.safeParse({
       summary: "finding",
       findings: [{ ...finding, path: "src/change.ts", line: 10 }],
+      limitations: [],
     }).success,
     true,
   );
@@ -454,6 +516,7 @@ test("rejects interactive locations outside contiguous added lines", () => {
         { ...finding, title: "Mixed range", path: "src/change.ts", line: 11, endLine: 13 },
         { ...finding, title: "Reversed range", path: "src/change.ts", line: 11, endLine: 10 },
       ],
+      limitations: [],
     },
     files,
   );
@@ -547,12 +610,61 @@ test("contains synchronous and asynchronous stall-handler failures", async () =>
   }
 });
 
+test("accepted output has one deadline that activity and duplicate acceptance cannot extend", () => {
+  const clock = new FakeSdkClock();
+  const events: string[] = [];
+  let deadlines = 0;
+  const monitor = new agentInternals.SdkSessionMonitor({
+    clock,
+    snapshot: () => ({}),
+    write: (event) => events.push(event),
+    onStall: () => assert.fail("accepted output must not resume investigation"),
+    onSubmissionDeadline: () => {
+      deadlines += 1;
+    },
+  });
+  monitor.start();
+  monitor.acceptSubmission();
+  clock.advance(agentInternals.SDK_SUBMISSION_GRACE_MS - 1);
+  monitor.observe({ type: "assistant", tool: "Read" });
+  monitor.acceptSubmission();
+  assert.equal(deadlines, 0);
+  clock.advance(1);
+  assert.equal(deadlines, 1);
+  assert.deepEqual(events, ["submission-accepted", "submission-deadline"]);
+  assert.equal(clock.pendingTimers, 0);
+  monitor.acceptSubmission();
+  monitor.observe({ type: "assistant" });
+  clock.advance(agentInternals.SDK_SESSION_STALL_MS);
+  assert.equal(deadlines, 1);
+});
+
+test("natural completion cancels the accepted-output deadline", () => {
+  const clock = new FakeSdkClock();
+  const monitor = new agentInternals.SdkSessionMonitor({
+    clock,
+    snapshot: () => ({}),
+    write: () => undefined,
+    onStall: () => assert.fail("unexpected stall"),
+    onSubmissionDeadline: () => assert.fail("completion deadline survived cleanup"),
+  });
+  monitor.start();
+  monitor.acceptSubmission();
+  monitor.stop();
+  clock.advance(agentInternals.SDK_SESSION_STALL_MS);
+  assert.equal(clock.pendingTimers, 0);
+});
+
 test("rejects model-authored apply suggestions", () => {
   assert.equal(
     agentInternals.submissionSchema.safeParse({
       summary: "finding",
+      limitations: [],
       findings: [
         {
+          evidenceRefs: ["ev-1"],
+          countercheck: "Checked the relevant caller for a guard.",
+          counterevidenceRefs: [],
           title: "Replace the affected region",
           severity: "HIGH",
           why: "The current region returns the wrong value.",
@@ -569,6 +681,9 @@ test("rejects model-authored apply suggestions", () => {
 
 test("rejects required finding prose that normalizes to empty", () => {
   const finding = {
+    evidenceRefs: ["ev-1"],
+    countercheck: "Checked the relevant caller for a guard.",
+    counterevidenceRefs: [],
     title: "Actionable defect",
     severity: "HIGH",
     why: "The defect breaks a supported path.",
@@ -580,6 +695,7 @@ test("rejects required finding prose that normalizes to empty", () => {
       agentInternals.submissionSchema.safeParse({
         summary: "finding",
         findings: [{ ...finding, [field]: " \t\n " }],
+        limitations: [],
       }).success,
       false,
       field,
@@ -590,8 +706,12 @@ test("rejects required finding prose that normalizes to empty", () => {
 test("renders structured finding prose and a deterministic AI prompt", () => {
   const submission = agentInternals.toSubmission({
     summary: "finding",
+    limitations: [],
     findings: [
       {
+        evidenceRefs: ["ev-1"],
+        countercheck: "Checked the relevant caller for a guard.",
+        counterevidenceRefs: [],
         title: "  Return   the result ",
         severity: "HIGH",
         why: " The current path   drops the result. ",
@@ -625,8 +745,12 @@ test("renders structured finding prose and a deterministic AI prompt", () => {
 test("does not create an AI prompt without an inline target", () => {
   const submission = agentInternals.toSubmission({
     summary: "finding",
+    limitations: [],
     findings: [
       {
+        evidenceRefs: ["ev-1"],
+        countercheck: "Checked the relevant caller for a guard.",
+        counterevidenceRefs: [],
         title: "Return the result",
         severity: "HIGH",
         why: "The current path drops the result.",
@@ -673,18 +797,55 @@ test("teaches the four severity definitions before review submission", () => {
   );
 
   const prompt = (queued[1] as { message: { content: string } }).message.content;
+  assert.match(prompt, /Batch independent reads in parallel/u);
+  assert.match(prompt, /Reuse delivered evidence/u);
+  assert.match(prompt, /locate definitions with Grep and use line-range Read/u);
+  assert.match(prompt, /Use read_repository_file for base revisions/u);
+  const codex = agentInternals.buildGoalPrompt(
+    "Check reader guidance.",
+    context,
+    [],
+    context.baseSha,
+    0,
+    [],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    "codex",
+  );
+  assert.match(codex, /Batch independent reads in parallel/u);
+  assert.match(codex, /use search_repository.*before using read_repository_file/u);
+  assert.doesNotMatch(codex, /line-range Read|use only Read, Glob, Grep/u);
   for (const severity of ["CRITICAL", "HIGH", "MODERATE", "LOW"])
     assert.match(prompt, new RegExp(`- ${severity}:`, "u"));
   assert.match(prompt, /Omit style preferences, nits, and informational observations/u);
   assert.doesNotMatch(prompt, /- MEDIUM:|- INFO:/u);
   assert.match(prompt, /Set endLine only when the finding spans a contiguous range/u);
   assert.doesNotMatch(prompt, /raw replacement text|apply suggestions/u);
-  assert.match(agentInternals.repairPrompt(1), /MEDIUM and INFO are invalid/u);
-  assert.match(agentInternals.repairPrompt(1), /requires path and line/u);
-  assert.match(agentInternals.repairPrompt(1, true, false), /optional location fields/u);
-  assert.doesNotMatch(agentInternals.repairPrompt(1), /suggestion/u);
-  assert.doesNotMatch(agentInternals.repairPrompt(1), /read_pr_conversation|read_pr_diff/u);
-  assert.match(agentInternals.repairPrompt(1, false), /read_review_briefing/u);
+  const correction = { kind: "validation", attempt: 1 } as const;
+  assert.match(agentInternals.repairPrompt(correction), /validation correction 1 of 5/u);
+  assert.match(
+    agentInternals.repairPrompt(correction),
+    /Severity must be CRITICAL, HIGH, MODERATE, LOW/u,
+  );
+  assert.match(
+    agentInternals.repairPrompt(correction),
+    /Every finding needs a changed path and participating added line/u,
+  );
+  assert.match(
+    agentInternals.repairPrompt(correction, true, false),
+    /Publication locations are optional/u,
+  );
+  assert.doesNotMatch(agentInternals.repairPrompt(correction), /suggestion/u);
+  assert.doesNotMatch(
+    agentInternals.repairPrompt(correction),
+    /read_pr_conversation|read_pr_diff/u,
+  );
+  assert.match(agentInternals.repairPrompt(correction, false), /read_review_briefing/u);
+  const inspection = agentInternals.repairPrompt({ kind: "inspection", remainingCycles: 3 });
+  assert.match(inspection, /inspection continuation \(3 inspection recovery cycles remaining\)/u);
+  assert.doesNotMatch(inspection, /validation correction/u);
 });
 
 test("starts each review with a bounded Claude goal command", () => {

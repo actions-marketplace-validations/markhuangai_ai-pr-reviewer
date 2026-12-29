@@ -9,6 +9,7 @@ import {
 } from "./agent-test-helpers.js";
 import {
   runResolutionVerifiers,
+  RESOLUTION_DEADLINE_MS,
   resolutionInternals,
   verifyResolution,
   type ResolutionQuery,
@@ -16,6 +17,7 @@ import {
 import type { ReviewLifecycleThreadRecord } from "../src/lib/github-review-lifecycle.js";
 import type {
   SDKActiveGoalMessage,
+  SDKMessage,
   SDKResultMessage,
   SDKUserMessage,
 } from "@anthropic-ai/claude-agent-sdk";
@@ -71,11 +73,6 @@ function resolutionSubmitTool(options: Options): {
   const submit = output.instance._registeredTools.submit_resolution;
   assert.ok(submit);
   return submit;
-}
-
-function resolutionMessageText(message: SDKUserMessage): string {
-  const content = message.message.content;
-  return typeof content === "string" ? content : JSON.stringify(content);
 }
 
 const context: PullRequestContext = {
@@ -306,6 +303,68 @@ test("logs resolution failures and cleanup", async (t) => {
   assert.match(output.join(""), /session cleanup.*"outcome":"success"/u);
 });
 
+for (const parentCancels of [false, true]) {
+  test(`a hung resolution verifier ${parentCancels ? "honors parent cancellation during close" : "fails at its deadline with redacted diagnostics"}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: 0 });
+    const output: string[] = [];
+    t.mock.method(process.stdout, "write", (chunk: string | Uint8Array) => {
+      output.push(chunk.toString());
+      return true;
+    });
+    const ready = manualSignal<AbortSignal | undefined>();
+    const closing = manualSignal<undefined>();
+    const closed = manualSignal<undefined>();
+    const parent = new AbortController();
+    const sessionId = "12345678-1234-1234-1234-123456789abc";
+    const query = ((input: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => ({
+      async *[Symbol.asyncIterator](): AsyncGenerator<SDKMessage> {
+        yield { type: "system", subtype: "init", session_id: sessionId } as SDKMessage;
+        await input.prompt[Symbol.asyncIterator]().next();
+        ready.resolve(input.options.abortController?.signal);
+        await closed.promise;
+        throw new Error(`Cleanup diagnostic ${config.aiSecret}`);
+      },
+      close: () => {
+        closing.resolve(undefined);
+      },
+      interrupt: () => Promise.resolve(undefined),
+    })) as unknown as ResolutionQuery;
+    const running = verifyResolution(context, thread, config, "/workspace", query, parent);
+    const signal = await ready.promise;
+    assert.ok(signal);
+    t.mock.timers.tick(RESOLUTION_DEADLINE_MS - 1);
+    assert.equal(signal.aborted, false);
+    t.mock.timers.tick(1);
+    await closing.promise;
+    const deadline = "Resolution verification exceeded its five-minute deadline.";
+    assert.equal((signal.reason as Error).message, deadline);
+    if (parentCancels) {
+      const cancellation = new CancellationError("SIGTERM");
+      const rejected = assert.rejects(running, (error: unknown) => error === cancellation);
+      parent.abort(cancellation);
+      closed.resolve(undefined);
+      await rejected;
+      assert.doesNotMatch(output.join(""), /session failure/u);
+    } else {
+      closed.resolve(undefined);
+      assert.deepEqual(await running, { status: "failed", error: deadline });
+      const lines = output.filter((line) => /\[resolution 1\] session (failure|end)/u.test(line));
+      assert.equal(lines.length, 2);
+      assert.match(
+        lines[0] ?? "",
+        /"phase":"deadline".*Resolution verification exceeded its five-minute deadline\./u,
+      );
+      assert.ok(lines.every((line) => line.includes(sessionId)));
+      assert.match(
+        lines[1] ?? "",
+        /"phase":"deadline".*"verdict_accepted":false,"repair_attempts":0,"stall_recoveries":0/u,
+      );
+      assert.match(output.join(""), /session cleanup.*Cleanup diagnostic \[REDACTED\]/u);
+      assert.ok(!output.join("").includes(config.aiSecret));
+    }
+  });
+}
+
 test("resolution verifier preserves non-high confidence verdicts for the lifecycle guard", async () => {
   const result = await verifyResolution(
     context,
@@ -321,7 +380,7 @@ test("resolution verifier preserves non-high confidence verdicts for the lifecyc
   assert.equal(result.confidence, "medium");
 });
 
-test("finalizes an accepted resolution when the SDK stops yielding messages", async (t) => {
+test("finalizes a silent accepted resolution after its completion grace", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: 0 });
   const output: string[] = [];
   t.mock.method(process.stdout, "write", (chunk: string | Uint8Array) => {
@@ -363,7 +422,7 @@ test("finalizes an accepted resolution when the SDK stops yielding messages", as
 
   const running = verifyResolution(context, thread, config, "/workspace", query);
   await ready.promise;
-  t.mock.timers.tick(agentInternals.SDK_SESSION_STALL_MS);
+  t.mock.timers.tick(agentInternals.SDK_SUBMISSION_GRACE_MS);
   const result = await running;
 
   assert.deepEqual(result, {
@@ -375,13 +434,12 @@ test("finalizes an accepted resolution when the SDK stops yielding messages", as
   assert.equal(interrupts, 1);
   assert.equal(closes, 1);
   const logs = output.join("");
-  assert.match(logs, /session heartbeat.*"active_goal_reason":"checking verifier"/u);
-  assert.match(logs, /session heartbeat.*"verdict_accepted":true/u);
-  assert.match(logs, /session stall-detected.*"elapsed_since_sdk_message_ms":300000/u);
+  assert.match(logs, /session submission-accepted.*"grace_ms":30000/u);
+  assert.match(logs, /session submission-deadline.*"grace_ms":30000/u);
   assert.match(logs, /session verdict-finalized.*"terminal_sdk_result":false/u);
 });
 
-test("lets an accepted verdict win an interrupted verifier boundary", async (t) => {
+test("finalizes an accepted verifier just before its deadline", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: 0 });
   const ready = manualSignal<undefined>();
   const boundary = manualSignal<undefined>();
@@ -399,17 +457,16 @@ test("lets an accepted verdict win an interrupted verifier boundary", async (t) 
       const accepted = await resolutionSubmitTool(input.options).handler({
         verdict: "fixed",
         confidence: "high",
-        rationale: "accepted during interrupt",
+        rationale: "accepted before the deadline",
       });
       assert.equal(accepted.content[0]?.text, "Resolution accepted.");
-      yield resolutionResult(1, "error_during_execution");
+      yield resolutionResult(1);
       const next = await messages.next();
       extraPrompt = !next.done;
     },
     mcpServerStatus: () => Promise.resolve([]),
     interrupt: () => {
       interrupts += 1;
-      boundary.resolve(undefined);
       return Promise.resolve(undefined);
     },
     close: () => {
@@ -419,97 +476,20 @@ test("lets an accepted verdict win an interrupted verifier boundary", async (t) 
 
   const running = verifyResolution(context, thread, config, "/workspace", query);
   await ready.promise;
-  t.mock.timers.tick(agentInternals.SDK_SESSION_STALL_MS);
+  t.mock.timers.tick(RESOLUTION_DEADLINE_MS - 1);
+  boundary.resolve(undefined);
   const result = await running;
+  t.mock.timers.tick(1);
 
   assert.deepEqual(result, {
     status: "completed",
     verdict: "fixed",
     confidence: "high",
-    rationale: "accepted during interrupt",
+    rationale: "accepted before the deadline",
   });
   assert.equal(extraPrompt, false);
-  assert.equal(interrupts, 1);
+  assert.equal(interrupts, 0);
   assert.equal(closes, 1);
-});
-
-test("continues resolution verification across repeated SDK stalls", async (t) => {
-  t.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: 0 });
-  const output: string[] = [];
-  t.mock.method(process.stdout, "write", (chunk: string | Uint8Array) => {
-    output.push(chunk.toString());
-    return true;
-  });
-  const ready = [manualSignal<undefined>(), manualSignal<undefined>()];
-  const boundaries = [manualSignal<undefined>(), manualSignal<undefined>()];
-  const continuations: string[] = [];
-  let interrupts = 0;
-  let closes = 0;
-  const query = ((input: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => ({
-    async *[Symbol.asyncIterator](): AsyncGenerator<SDKResultMessage> {
-      const messages = input.prompt[Symbol.asyncIterator]();
-      const initial = await messages.next();
-      assert.equal(initial.done, false);
-      await markReadEvidence(input.options);
-      ready[0]?.resolve(undefined);
-      for (let index = 0; index < boundaries.length; index += 1) {
-        const boundary = boundaries[index];
-        assert.ok(boundary);
-        await boundary.promise;
-        yield resolutionResult(index + 1, "error_during_execution");
-        const continuation = await messages.next();
-        assert.equal(continuation.done, false);
-        continuations.push(resolutionMessageText(continuation.value));
-        if (index + 1 < boundaries.length) ready[index + 1]?.resolve(undefined);
-      }
-      const accepted = await resolutionSubmitTool(input.options).handler({
-        verdict: "fixed",
-        confidence: "high",
-        rationale: "recovered verifier",
-      });
-      assert.equal(accepted.content[0]?.text, "Resolution accepted.");
-      yield resolutionResult(3);
-      assert.equal((await messages.next()).done, true);
-    },
-    mcpServerStatus: () => Promise.resolve([]),
-    interrupt: () => {
-      const call = interrupts;
-      interrupts += 1;
-      if (call === 0) return Promise.reject(new Error("resolution interrupt unavailable"));
-      const boundary = boundaries[call - 1];
-      boundary?.resolve(undefined);
-      return Promise.resolve(undefined);
-    },
-    close: () => {
-      closes += 1;
-    },
-  })) as unknown as ResolutionQuery;
-
-  const running = verifyResolution(context, thread, config, "/workspace", query);
-  await ready[0]?.promise;
-  t.mock.timers.tick(agentInternals.SDK_SESSION_STALL_MS);
-  for (let index = 0; index < 4; index += 1) await Promise.resolve();
-  t.mock.timers.tick(agentInternals.SDK_SESSION_STALL_MS);
-  await ready[1]?.promise;
-  t.mock.timers.tick(agentInternals.SDK_SESSION_STALL_MS);
-  const result = await running;
-
-  assert.deepEqual(result, {
-    status: "completed",
-    verdict: "fixed",
-    confidence: "high",
-    rationale: "recovered verifier",
-  });
-  assert.equal(interrupts, 3);
-  assert.equal(closes, 1);
-  assert.equal(continuations.length, 2);
-  assert.equal(
-    continuations.every((message) => message.includes("Continue the same resolution verification")),
-    true,
-  );
-  assert.match(output.join(""), /interrupt-failed.*resolution interrupt unavailable/u);
-  assert.match(output.join(""), /interrupted-turn-boundary/u);
-  assert.match(output.join(""), /session end/u);
 });
 
 test("resolution prompt bounds large untrusted thread content", () => {
@@ -731,6 +711,17 @@ test("configures a read-only verifier and processes verifiers in bounded batches
   assert.equal(options.cwd, "/workspace");
   assert.equal(options.effort, "high");
   assert.equal(options.abortController, controller);
+  for (const effort of ["xhigh", "high", "low", undefined] as const) {
+    const configured = resolutionInternals.optionsForResolution(
+      { ...config, ...(effort === undefined ? {} : { effort }), maxTurns: 27 },
+      "/workspace",
+      controller,
+      {} as never,
+    );
+    assert.equal(configured.effort, effort);
+    assert.equal(configured.maxTurns, 27);
+    assert.match(configured.systemPrompt as string, /Batch independent reads in parallel/u);
+  }
   assert.deepEqual(options.tools, ["Read", "Glob", "Grep"]);
   assert.deepEqual(options.allowedTools, [
     "Read",
@@ -772,4 +763,153 @@ test("configures a read-only verifier and processes verifiers in bounded batches
     await runResolutionVerifiers(context, [], config, "/workspace", scriptedQuery([])),
     [],
   );
+});
+
+test("bounds verifier completion while preserving failures and cancellation", async (t) => {
+  for (const mode of [
+    "activity",
+    "provider-failure",
+    "provider-error-success-subtype",
+    "provider-error-during-close",
+    "reader-timeout",
+    "reader-failure",
+    "natural-reader-failure",
+    "close-failure",
+    "cancellation",
+    "interrupt-failure",
+    "interrupt-pending",
+  ] as const) {
+    await t.test(mode, async (st) => {
+      st.mock.timers.enable({ apis: ["Date", "setInterval", "setTimeout"], now: 0 });
+      const ready = manualSignal<undefined>();
+      const activity = manualSignal<undefined>();
+      const observed = manualSignal<undefined>();
+      const terminal = manualSignal<undefined>();
+      const closing = manualSignal<undefined>();
+      const closed = manualSignal<undefined>();
+      const controller = new AbortController();
+      let closes = 0;
+      let interrupts = 0;
+      const natural =
+        mode === "provider-failure" ||
+        mode === "provider-error-success-subtype" ||
+        mode === "natural-reader-failure";
+      const readerFails = mode.endsWith("reader-failure") || mode === "cancellation";
+      const providerError = {
+        ...resolutionResult(1),
+        subtype: "success",
+        is_error: true,
+        api_error_status: 503,
+        result: "Model provider unavailable",
+      } as SDKResultMessage;
+      const query = ((input: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => ({
+        async *[Symbol.asyncIterator](): AsyncGenerator<SDKResultMessage | SDKActiveGoalMessage> {
+          const messages = input.prompt[Symbol.asyncIterator]();
+          await messages.next();
+          await markReadEvidence(input.options);
+          const submit = resolutionSubmitTool(input.options);
+          const accepted = await submit.handler({
+            verdict: "fixed",
+            confidence: "high",
+            rationale: "Current guard verified",
+          });
+          assert.equal(accepted.content[0]?.text, "Resolution accepted.");
+          ready.resolve(undefined);
+          if (mode === "activity") {
+            await activity.promise;
+            yield {
+              type: "active_goal",
+              value: { condition: "verify", iterations: 3 },
+            } as SDKActiveGoalMessage;
+            const duplicate = await submit.handler({
+              verdict: "not_fixed",
+              confidence: "high",
+              rationale: "Replacement",
+            });
+            assert.match(duplicate.content[0]?.text ?? "", /already accepted/u);
+            observed.resolve(undefined);
+          }
+          if (natural) {
+            if (mode === "provider-error-success-subtype") {
+              yield providerError;
+            } else {
+              yield resolutionResult(
+                1,
+                mode === "provider-failure" ? "error_during_execution" : "success",
+              );
+            }
+            terminal.resolve(undefined);
+          }
+          await closed.promise;
+          if (mode === "provider-error-during-close") yield providerError;
+          assert.equal((await messages.next()).done, true);
+          if (readerFails) throw new Error("verifier reader failed during shutdown");
+        },
+        mcpServerStatus: () => assert.fail("verifiers do not configure external MCP servers"),
+        interrupt: () => {
+          interrupts += 1;
+          if (mode === "interrupt-pending") return new Promise<never>(() => undefined);
+          if (mode === "interrupt-failure")
+            return Promise.reject(new Error("verifier interrupt unavailable"));
+          return Promise.resolve(undefined);
+        },
+        close: () => {
+          closes += 1;
+          closing.resolve(undefined);
+          if (mode === "close-failure") throw new Error("verifier close failed");
+          if (mode !== "reader-timeout") closed.resolve(undefined);
+        },
+      })) as unknown as ResolutionQuery;
+      const running = verifyResolution(context, thread, config, "/workspace", query, controller);
+      await ready.promise;
+      if (mode === "cancellation") {
+        const cancellation = new CancellationError("SIGTERM");
+        const rejected = assert.rejects(running, (error: unknown) => error === cancellation);
+        controller.abort(cancellation);
+        await rejected;
+        assert.equal(closes, 1);
+        assert.equal(interrupts, 0);
+        return;
+      }
+      if (mode === "activity") {
+        st.mock.timers.tick(agentInternals.SDK_SUBMISSION_GRACE_MS - 1);
+        activity.resolve(undefined);
+        await observed.promise;
+        assert.equal(closes, 0);
+        st.mock.timers.tick(1);
+      } else if (natural) await terminal.promise;
+      else st.mock.timers.tick(agentInternals.SDK_SUBMISSION_GRACE_MS);
+      if (mode === "reader-timeout") {
+        await closing.promise;
+        st.mock.timers.tick(agentInternals.SDK_SESSION_CLOSE_MS);
+      }
+      const result = await running;
+      closed.resolve(undefined);
+      const expectedError = readerFails
+        ? /verifier reader failed during shutdown/u
+        : mode === "provider-failure"
+          ? /interrupted 1/u
+          : mode === "provider-error-success-subtype" || mode === "provider-error-during-close"
+            ? /Model provider unavailable/u
+            : mode === "reader-timeout"
+              ? /reader did not stop within 5000 ms/u
+              : mode === "close-failure"
+                ? /verifier close failed/u
+                : undefined;
+      assert.equal(result.status, expectedError === undefined ? "completed" : "failed");
+      if (expectedError !== undefined) assert.match(result.error ?? "", expectedError);
+      else
+        assert.deepEqual(result, {
+          status: "completed",
+          verdict: "fixed",
+          confidence: "high",
+          rationale: "Current guard verified",
+        });
+      assert.equal(closes, 1);
+      assert.equal(interrupts, natural ? 0 : 1);
+      assert.equal(controller.signal.aborted, false);
+      st.mock.timers.tick(agentInternals.SDK_SESSION_STALL_MS);
+      assert.equal(closes, 1);
+    });
+  }
 });

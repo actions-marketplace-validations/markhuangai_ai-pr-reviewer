@@ -10,19 +10,18 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
 import { throwIfAborted } from "../lib/bootstrap/cancellation.js";
 import type { ReviewConversationSnapshot } from "../lib/review-context.js";
-import type { ChangedFile, PullRequestContext, ReviewBriefing } from "../lib/types.js";
+import type { PullRequestContext, ReviewEvidenceBounds, ReviewSourceRange } from "../lib/types.js";
+import { readGitMergeBase, readPullRequestFilesFromSnapshots } from "../lib/git-changed-files.js";
 import { errorMessage, isRecord } from "./agent-logging.js";
-import { streamGitToFile } from "./git-stream.js";
+import { streamGitToFile, diffArguments, indexDiff } from "./git-stream.js";
+import type { ChangedDiffLine } from "./review-coverage.js";
+
+export { readGitMergeBase as resolveMergeBase };
 
 const DIFF_PAGE_BYTES = 4 * 1024;
 const CONVERSATION_PAGE_BYTES = 4 * 1024;
 const REPOSITORY_PAGE_BYTES = 12 * 1024;
 export const BRIEFING_PAGE_BYTES = 16 * 1024;
-const BRIEFING_BODY_CHUNK_BYTES = 4 * 1024;
-const BRIEFING_MAX_AUTHORS = 32;
-const BRIEFING_MAX_RECORDS = 4_096;
-const BRIEFING_MAX_SERIALIZED_BYTES = 512 * 1024;
-const BRIEFING_TRUNCATION_RESERVE_BYTES = 1_024;
 export const MODEL_TOOL_RESULT_BYTES = 24 * 1024;
 const MAX_GIT_STDERR_BYTES = 64 * 1024;
 const COMMIT_SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu;
@@ -40,7 +39,7 @@ export function jsonToolResult(value: unknown): CallToolResult {
   return { content: [{ type: "text", text }] };
 }
 
-function toolResultSerializedBytes(text: string): number {
+export function toolResultSerializedBytes(text: string): number {
   return Buffer.byteLength(JSON.stringify({ content: [{ type: "text", text }] }), "utf8");
 }
 
@@ -127,6 +126,140 @@ async function allowsRepositoryPath(cwd: string, candidate: string): Promise<boo
   }
 }
 
+export function nonnegativeInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function hasTruncationMarker(value: unknown): boolean {
+  if (typeof value === "string") return /\[output truncated(?: at [^\]]+)?\]/iu.test(value);
+  if (Array.isArray(value)) return value.some(hasTruncationMarker);
+  if (!isRecord(value)) return false;
+  if (
+    value.truncated === true ||
+    value.truncatedByTokenCap === true ||
+    value.countIsComplete === false
+  )
+    return true;
+  return ["content", "text", "file"].some((key) => hasTruncationMarker(value[key]));
+}
+
+function nativeReadDeliveryMatches(
+  response: unknown,
+  content: string,
+  startLine: number,
+  numLines: number,
+  totalLines: number,
+): boolean {
+  const text = isRecord(response) ? response.content : response;
+  if (typeof text !== "string") return false;
+  if (content === "" && totalLines <= 1)
+    return (
+      text ===
+      "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>"
+    );
+
+  const lines = content.split("\n");
+  const deliveredLines = text.split("\n");
+  // Claude can use a colon as the line-number separator for tab-indented content.
+  const separator = text.startsWith(`${startLine}\t`) ? "\t" : ":";
+  return (
+    lines.length === numLines &&
+    deliveredLines.length === numLines &&
+    lines.every(
+      (line, index) =>
+        deliveredLines[index] === `${startLine + index}${separator}${line.replace(/\r$/u, "")}`,
+    )
+  );
+}
+
+export function nativeQueryAssessment(
+  cwd: string,
+  name: string,
+  inputValue: unknown,
+  result: Readonly<Record<string, unknown>> | undefined,
+  response: unknown,
+  nativeReadResult: Readonly<Record<string, unknown>> | undefined,
+): { readonly partial: boolean; readonly bounds?: ReviewEvidenceBounds; readonly reason?: string } {
+  if (!isRecord(inputValue) || (name !== "Read" && name !== "Grep")) return { partial: false };
+  if (name === "Read") {
+    const structuredDelivery = result?.type === "text" && isRecord(result.file);
+    const metadata = structuredDelivery ? result : nativeReadResult;
+    const file = metadata?.type === "text" && isRecord(metadata.file) ? metadata.file : undefined;
+    const content = file?.content;
+    const startLine = nonnegativeInteger(file?.startLine);
+    const numLines = nonnegativeInteger(file?.numLines);
+    const totalLines = nonnegativeInteger(file?.totalLines);
+    const offset = inputValue.offset === undefined ? 1 : nonnegativeInteger(inputValue.offset);
+    const limit = inputValue.limit === undefined ? undefined : nonnegativeInteger(inputValue.limit);
+    const truncated = hasTruncationMarker(metadata) || hasTruncationMarker(response);
+    const verified =
+      file !== undefined &&
+      typeof content === "string" &&
+      typeof file.filePath === "string" &&
+      typeof inputValue.file_path === "string" &&
+      resolve(cwd, file.filePath) === resolve(cwd, inputValue.file_path) &&
+      startLine !== undefined &&
+      startLine >= 1 &&
+      startLine === offset &&
+      numLines !== undefined &&
+      totalLines !== undefined &&
+      (numLines === 0
+        ? totalLines === 0 && startLine === 1
+        : startLine + numLines - 1 <= totalLines) &&
+      (inputValue.limit === undefined || (limit !== undefined && limit > 0 && numLines <= limit)) &&
+      inputValue.pages === undefined;
+    let reason: string | undefined;
+    if (truncated) reason = "Native Read output was truncated.";
+    else if (!verified)
+      reason = "Native Read metadata was missing or did not match the path and range.";
+    else if (
+      !structuredDelivery &&
+      !nativeReadDeliveryMatches(response, content, startLine, numLines, totalLines)
+    )
+      reason = "Delivered native Read text did not match its metadata.";
+    return {
+      partial: reason !== undefined,
+      ...(reason === undefined ? {} : { reason }),
+      bounds: {
+        ...(offset === undefined ? {} : { offset }),
+        ...(limit === undefined ? {} : { limit }),
+        ...(verified ? { startLine, numLines, totalLines } : {}),
+        ...(truncated ? { truncated: true } : {}),
+      },
+    };
+  }
+
+  const offset = nonnegativeInteger(inputValue.offset) ?? nonnegativeInteger(result?.appliedOffset);
+  const limit =
+    nonnegativeInteger(inputValue.head_limit) ?? nonnegativeInteger(result?.appliedLimit);
+  const count = nonnegativeInteger(result?.mode === "content" ? result.numLines : result?.numFiles);
+  const total = nonnegativeInteger(
+    result?.mode === "content" ? result.totalLines : result?.totalFiles,
+  );
+  const truncated =
+    hasTruncationMarker(result) ||
+    (offset !== undefined && offset > 0) ||
+    (total !== undefined && count !== undefined && total > count) ||
+    (limit !== undefined &&
+      limit > 0 &&
+      count !== undefined &&
+      count >= limit &&
+      total === undefined);
+  return {
+    partial:
+      truncated ||
+      offset === undefined ||
+      limit === undefined ||
+      count === undefined ||
+      (typeof inputValue.head_limit === "number" && inputValue.head_limit > 0),
+    bounds: {
+      ...(offset === undefined ? {} : { offset }),
+      ...(limit === undefined ? {} : { headLimit: limit }),
+      ...(truncated ? { truncated: true } : {}),
+    },
+  };
+}
+
 export const repositoryReadHook: HookCallback = async (input: HookInput) => {
   if (input.hook_event_name !== "PreToolUse") return { continue: true };
   const toolInput = isRecord(input.tool_input) ? input.tool_input : undefined;
@@ -202,12 +335,6 @@ export class PullRequestConversationReader {
   }
 }
 
-interface ReviewBriefingPage {
-  readonly page: number;
-  readonly records: readonly Record<string, unknown>[];
-  readonly done: boolean;
-}
-
 export function splitUtf8(value: string, maxBytes: number): readonly string[] {
   if (maxBytes < 4) throw new Error("UTF-8 page chunks must allow a complete code point.");
   const bytes = Buffer.from(value, "utf8");
@@ -229,220 +356,26 @@ export function splitUtf8(value: string, maxBytes: number): readonly string[] {
   return parts;
 }
 
-function briefingExcerpt(value: string, limit = 320): string {
-  const normalized = value.replace(/\s+/gu, " ").trim();
-  if (normalized.length <= limit) return normalized;
-  return `${normalized.slice(0, Math.max(0, limit - 1)).trimEnd()}…`;
-}
-
-function briefingTail(value: string, limit = 320): string {
-  const normalized = value.replace(/\s+/gu, " ").trim();
-  if (normalized.length <= limit) return normalized;
-  return `…${normalized.slice(-Math.max(0, limit - 1)).trimStart()}`;
-}
-
-function briefingPageWithinLimits(page: ReviewBriefingPage): boolean {
-  const text = JSON.stringify(page);
-  return (
-    Buffer.byteLength(text, "utf8") <= BRIEFING_PAGE_BYTES &&
-    toolResultSerializedBytes(text) <= MODEL_TOOL_RESULT_BYTES
-  );
-}
-
-function briefingBodyRecords(
-  record: Record<string, unknown>,
-  body: string,
-): readonly Record<string, unknown>[] {
-  let chunkBytes = Math.min(
-    BRIEFING_BODY_CHUNK_BYTES,
-    Math.max(4, Buffer.byteLength(body, "utf8")),
-  );
-  for (let attempt = 0; attempt < 16; attempt += 1) {
-    const chunks = splitUtf8(body, chunkBytes);
-    const records = chunks.map((chunk, part) => ({
-      ...record,
-      body: chunk,
-      bodyPart: part,
-      bodyParts: chunks.length,
-    }));
-    if (
-      records.every((chunkedRecord) =>
-        briefingPageWithinLimits({ page: 1, records: [chunkedRecord], done: false }),
-      )
-    )
-      return chunks.length === 1 ? [record] : records;
-    if (chunkBytes <= 4) throw new Error("Review briefing body cannot fit the bounded page size.");
-    chunkBytes = Math.max(4, Math.floor(chunkBytes / 2));
-  }
-  throw new Error("Review briefing body cannot fit the bounded page size.");
-}
-
-function boundBriefingRecords(
-  records: readonly Record<string, unknown>[],
-): readonly Record<string, unknown>[] {
-  const bounded: Record<string, unknown>[] = [];
-  const omittedByKind: Record<string, number> = {};
-  let serializedBytes = Buffer.byteLength(
-    JSON.stringify({ page: 1, records: [], done: false }),
-    "utf8",
-  );
-  let omittedRecords = 0;
-  for (const record of records) {
-    const recordBytes = Buffer.byteLength(JSON.stringify(record), "utf8");
-    const commaBytes = bounded.length === 0 ? 0 : 1;
-    if (
-      bounded.length >= BRIEFING_MAX_RECORDS ||
-      serializedBytes + commaBytes + recordBytes + BRIEFING_TRUNCATION_RESERVE_BYTES >
-        BRIEFING_MAX_SERIALIZED_BYTES
-    ) {
-      omittedRecords += 1;
-      const kind = typeof record.kind === "string" ? record.kind : "unknown";
-      omittedByKind[kind] = (omittedByKind[kind] ?? 0) + 1;
-      continue;
-    }
-    bounded.push(record);
-    serializedBytes += commaBytes + recordBytes;
-  }
-  if (omittedRecords === 0) return bounded;
-  bounded.push({
-    kind: "briefing_truncated",
-    omittedRecords,
-    omittedByKind,
-    maxRecords: BRIEFING_MAX_RECORDS,
-    maxSerializedBytes: BRIEFING_MAX_SERIALIZED_BYTES,
-  });
-  return bounded;
-}
-
-export class ReviewBriefingReader {
-  private readonly records: readonly Record<string, unknown>[];
-  private index = 0;
-  private page = 0;
-  private reachedEnd = false;
-
-  constructor(
-    context: PullRequestContext,
-    files: readonly ChangedFile[],
-    conversation: ReviewConversationSnapshot,
-    briefing: ReviewBriefing,
-  ) {
-    const records: Record<string, unknown>[] = [
-      {
-        kind: "pull_request",
-        repository: context.repository,
-        number: context.number,
-        title: context.title,
-        body: context.body ?? "",
-        baseSha: context.baseSha,
-        headSha: context.headSha,
-      },
-      {
-        kind: "linked_issue_index",
-        count: briefing.linkedIssues.length,
-        referencesTruncated: briefing.linkedIssueReferencesTruncated,
-      },
-    ];
-    for (const issue of briefing.linkedIssues) {
-      records.push({
-        kind: "linked_issue",
-        number: issue.number,
-        title: issue.title,
-        state: issue.state,
-        htmlUrl: issue.htmlUrl,
-        body: issue.body,
-      });
-    }
-    for (const file of files) {
-      records.push({
-        kind: "changed_file",
-        path: file.path,
-        ...(file.previousPath === undefined ? {} : { previousPath: file.previousPath }),
-        status: file.status,
-        additions: file.additions,
-        deletions: file.deletions,
-        changes: file.changes,
-      });
-    }
-    for (const entry of conversation.entries) {
-      const messages = entry.kind === "inline_thread" ? entry.messages : [entry.message];
-      const first = messages[0]?.body ?? "";
-      const last = messages[messages.length - 1]?.body ?? first;
-      const authors = [
-        ...new Set(
-          messages
-            .map((message) => message.authorLogin)
-            .filter((login): login is string => login !== undefined),
-        ),
-      ];
-      records.push({
-        kind: "discussion_index",
-        entryKind: entry.kind,
-        id: entry.id,
-        ...(entry.kind === "inline_thread"
-          ? {
-              path: entry.path,
-              ...(entry.reviewId === undefined ? {} : { reviewId: entry.reviewId }),
-              ...(entry.line === undefined ? {} : { line: entry.line }),
-              messageCount: entry.messages.length,
-              isResolved: entry.isResolved,
-              isOutdated: entry.isOutdated,
-              ...(entry.resolvedByLogin === undefined
-                ? {}
-                : { resolvedByLogin: entry.resolvedByLogin }),
-              ...(entry.reviewIsMinimized === undefined
-                ? {}
-                : { reviewIsMinimized: entry.reviewIsMinimized }),
-              ...(entry.reviewMinimizedReason === undefined
-                ? {}
-                : { reviewMinimizedReason: entry.reviewMinimizedReason }),
-            }
-          : {}),
-        authors: authors.slice(0, BRIEFING_MAX_AUTHORS),
-        ...(authors.length > BRIEFING_MAX_AUTHORS ? { authorCount: authors.length } : {}),
-        firstExcerpt: briefingExcerpt(first),
-        lastExcerpt: briefingTail(last),
-      });
-    }
-    const expandedRecords = records.flatMap((record) => {
-      const body = typeof record.body === "string" ? record.body : undefined;
-      return body === undefined ? [record] : briefingBodyRecords(record, body);
-    });
-    this.records = boundBriefingRecords(expandedRecords);
-    for (const record of this.records) {
-      if (!briefingPageWithinLimits({ page: 1, records: [record], done: false }))
-        throw new Error("Review briefing record exceeds the bounded page size.");
-    }
-  }
-
-  get complete(): boolean {
-    return this.reachedEnd;
-  }
-
-  readNext(): ReviewBriefingPage {
-    if (this.reachedEnd) return { page: this.page, records: [], done: true };
-    this.page += 1;
-    const records: Record<string, unknown>[] = [];
-    while (this.index < this.records.length) {
-      const record = this.records[this.index];
-      if (record === undefined) break;
-      const candidate = { page: this.page, records: [...records, record], done: false };
-      if (records.length > 0 && !briefingPageWithinLimits(candidate)) break;
-      records.push(record);
-      this.index += 1;
-    }
-    const done = this.index === this.records.length;
-    this.reachedEnd = done;
-    const page = { page: this.page, records, done };
-    if (!briefingPageWithinLimits(page))
-      throw new Error("Review briefing page exceeds the bounded page size.");
-    return page;
-  }
-}
-
 interface TextPage {
   readonly page: number;
   readonly content: string;
   readonly done: boolean;
+  readonly byteOffset?: number;
+  readonly byteLength?: number;
+  readonly sizeBytes?: number;
+  readonly ranges?: readonly ReviewSourceRange[];
+}
+
+export interface DiffFileSpan {
+  readonly paths: readonly string[];
+  readonly offset: number;
+  readonly size: number;
+  readonly changedLines?: readonly ChangedDiffLine[];
+}
+
+interface DiffReadSpan extends DiffFileSpan {
+  readonly sourceStart?: number;
+  readonly sourceSize?: number;
 }
 
 function utf8PageEnd(bytes: Buffer, start: number, proposedEnd: number, hasMore = false): number {
@@ -514,6 +447,27 @@ export class StringPageReader {
   }
 }
 
+export function mergeDeliveredRanges(
+  previous: readonly [number, number][],
+  start: number,
+  end: number,
+): { intervals: [number, number][]; before: number; total: number } {
+  const ordered: [number, number][] = [...previous, [start, end] as [number, number]].sort(
+    (left, right) => left[0] - right[0],
+  );
+  const intervals: [number, number][] = [];
+  for (const interval of ordered) {
+    const last = intervals.at(-1);
+    if (last !== undefined && interval[0] <= last[1]) last[1] = Math.max(last[1], interval[1]);
+    else intervals.push([...interval]);
+  }
+  return {
+    intervals,
+    before: previous.reduce((sum, [left, right]) => sum + right - left, 0),
+    total: intervals.reduce((sum, [left, right]) => sum + right - left, 0),
+  };
+}
+
 export class RepositoryFilePageReader {
   private file: FileHandle | undefined;
   private offset = 0;
@@ -526,7 +480,77 @@ export class RepositoryFilePageReader {
     private readonly path: string,
     private readonly sizeBytes: number,
     private readonly signal?: AbortSignal,
+    private readonly spans?: readonly DiffReadSpan[],
   ) {}
+
+  get remainingBytes(): number {
+    return this.sizeBytes - this.offset;
+  }
+
+  remainingFile(
+    path: string,
+  ): { bytes: number; start: number; paths: readonly string[]; totalBytes: number } | undefined {
+    let offset = 0;
+    for (const span of this.spans ?? []) {
+      const end = offset + span.size;
+      if (span.paths.includes(path) && end > this.offset)
+        return {
+          bytes: end - this.offset,
+          start: (span.sourceStart ?? 0) + Math.max(0, this.offset - offset),
+          paths: span.paths,
+          totalBytes: span.sourceSize ?? span.size,
+        };
+      offset = end;
+    }
+    return undefined;
+  }
+
+  private ranges(start: number, end: number): readonly ReviewSourceRange[] {
+    const ranges: ReviewSourceRange[] = [];
+    let offset = 0;
+    for (const span of this.spans ?? []) {
+      const finish = offset + span.size;
+      if (start < finish && end > offset)
+        ranges.push({
+          paths: span.paths,
+          start: (span.sourceStart ?? 0) + Math.max(start, offset) - offset,
+          end: (span.sourceStart ?? 0) + Math.min(end, finish) - offset,
+          totalBytes: span.sourceSize ?? span.size,
+        });
+      offset = finish;
+    }
+    return ranges;
+  }
+
+  private async readBytes(start: number, buffer: Buffer): Promise<number> {
+    if (this.file === undefined) throw new Error("Repository query is not open.");
+    const spans = this.spans ?? [{ paths: [], offset: 0, size: this.sizeBytes }];
+    let offset = 0;
+    let written = 0;
+    for (const span of spans) {
+      const end = offset + span.size;
+      if (start < end && written < buffer.length) {
+        const relative = Math.max(0, start - offset);
+        const requested = Math.min(span.size - relative, buffer.length - written);
+        let consumed = 0;
+        while (consumed < requested) {
+          throwIfAborted(this.signal);
+          const { bytesRead } = await this.file.read(
+            buffer,
+            written + consumed,
+            requested - consumed,
+            span.offset + relative + consumed,
+          );
+          if (bytesRead === 0) throw new Error("Repository query ended before its recorded size.");
+          consumed += bytesRead;
+        }
+        written += consumed;
+        start += consumed;
+      }
+      offset = end;
+    }
+    return written;
+  }
 
   get complete(): boolean {
     return this.reachedEnd;
@@ -556,46 +580,30 @@ export class RepositoryFilePageReader {
     this.file ??= await open(this.path, "r");
     throwIfAborted(this.signal);
     const start = this.offset;
-    if (this.sizeBytes === 0) {
-      const page = { page: this.page + 1, content: "", done: true };
-      if (!serializedQueryPageWithinLimit(page, extra))
-        throw new Error("Repository query page exceeds the bounded result size.");
-      this.page = page.page;
-      this.reachedEnd = true;
-      return page;
-    }
     const requestedBytes = Math.min(REPOSITORY_PAGE_BYTES + 4, this.sizeBytes - start);
     const buffer = Buffer.allocUnsafe(requestedBytes);
-    let bytesRead = 0;
-    while (bytesRead < requestedBytes) {
-      const result = await this.file.read(
-        buffer,
-        bytesRead,
-        requestedBytes - bytesRead,
-        start + bytesRead,
-      );
-      if (result.bytesRead === 0) break;
-      bytesRead += result.bytesRead;
-    }
+    const bytesRead = await this.readBytes(start, buffer);
     throwIfAborted(this.signal);
-    if (bytesRead === 0) throw new Error("Repository query ended before its recorded size.");
+    if (bytesRead === 0 && requestedBytes > 0)
+      throw new Error("Repository query ended before its recorded size.");
     const hasMore = start + bytesRead < this.sizeBytes;
     const available = buffer.subarray(0, bytesRead);
     let end = utf8PageEnd(available, 0, Math.min(REPOSITORY_PAGE_BYTES, bytesRead), hasMore);
-    let page: TextPage = {
+    const pageAt = (end: number): TextPage => ({
       page: this.page + 1,
       content: available.subarray(0, end).toString("utf8"),
       done: start + end === this.sizeBytes,
-    };
+      byteOffset: start,
+      byteLength: end,
+      sizeBytes: this.sizeBytes,
+      ...(this.spans === undefined ? {} : { ranges: this.ranges(start, start + end) }),
+    });
+    let page = pageAt(end);
     while (!serializedQueryPageWithinLimit(page, extra) && end > 0) {
       const reducedEnd = utf8PageEnd(available, 0, Math.floor(end / 2), hasMore);
       if (reducedEnd === end) break;
       end = reducedEnd;
-      page = {
-        page: this.page + 1,
-        content: available.subarray(0, end).toString("utf8"),
-        done: start + end === this.sizeBytes,
-      };
+      page = pageAt(end);
     }
     if (!serializedQueryPageWithinLimit(page, extra))
       throw new Error("Repository query page exceeds the bounded result size.");
@@ -712,7 +720,16 @@ export class PullRequestDiffArtifact {
     readonly size: number,
     private readonly directory: string,
     private readonly signal?: AbortSignal,
+    readonly files: readonly DiffFileSpan[] = [],
   ) {}
+
+  selectedFiles(paths: readonly string[] = []): readonly DiffFileSpan[] {
+    if (paths.some((path) => !this.files.some((file) => file.paths.includes(path))))
+      throw new Error("Selected diff paths must belong to the captured change.");
+    return paths.length === 0
+      ? this.files
+      : this.files.filter((file) => file.paths.some((path) => paths.includes(path)));
+  }
 
   createReader(): PullRequestDiffReader {
     return new PullRequestDiffReader(this.path, this.size, this.signal);
@@ -753,34 +770,6 @@ export async function resolveCommit(
   return resolved;
 }
 
-export async function resolveMergeBase(
-  cwd: string,
-  baseSha: string,
-  headSha: string,
-  signal?: AbortSignal,
-): Promise<string> {
-  throwIfAborted(signal);
-  let stdout: string;
-  try {
-    ({ stdout } = await execFileAsync("git", ["merge-base", baseSha, headSha], {
-      cwd,
-      encoding: "utf8",
-      maxBuffer: MAX_GIT_STDERR_BYTES,
-      ...(signal === undefined ? {} : { signal }),
-    }));
-  } catch (error) {
-    throwIfAborted(signal);
-    throw new Error(`Could not resolve the pull request merge base: ${errorMessage(error)}`, {
-      cause: error,
-    });
-  }
-  const mergeBase = stdout.trim();
-  if (!COMMIT_SHA_PATTERN.test(mergeBase)) {
-    throw new Error("Git returned an invalid pull request merge base.");
-  }
-  return mergeBase;
-}
-
 async function streamGitDiff(
   cwd: string,
   mergeBaseSha: string,
@@ -790,17 +779,7 @@ async function streamGitDiff(
 ): Promise<void> {
   await streamGitToFile(
     cwd,
-    [
-      `--attr-source=${mergeBaseSha}`,
-      "diff",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--no-color",
-      "--full-index",
-      mergeBaseSha,
-      headSha,
-      "--",
-    ],
+    [...diffArguments(mergeBaseSha), mergeBaseSha, headSha, "--"],
     path,
     "Git diff",
     signal,
@@ -832,15 +811,48 @@ export async function createPullRequestDiff(
     "Pull request head SHA",
     signal,
   );
-  const mergeBaseSha = await resolveMergeBase(repositoryRoot, baseSha, headSha, signal);
+  const mergeBaseSha = await readGitMergeBase(repositoryRoot, baseSha, headSha, signal);
+  return captureSnapshotDiff(context, repositoryRoot, temporaryRoot, mergeBaseSha, signal);
+}
+
+export async function captureSnapshotDiff(
+  context: PullRequestContext,
+  repositoryRoot: string,
+  temporaryRoot: string,
+  mergeBaseSha: string,
+  signal?: AbortSignal,
+): Promise<PullRequestDiffArtifact> {
   const directory = await mkdtemp(join(temporaryRoot, "ai-pr-reviewer-diff-"));
   const path = join(directory, "pull-request.diff");
   try {
     throwIfAborted(signal);
-    await streamGitDiff(repositoryRoot, mergeBaseSha, headSha, path, signal);
+    await streamGitDiff(repositoryRoot, mergeBaseSha, context.headSha, path, signal);
     const { size } = await stat(path);
     throwIfAborted(signal);
-    return new PullRequestDiffArtifact(mergeBaseSha, path, size, directory, signal);
+    const files = await indexDiff(
+      repositoryRoot,
+      mergeBaseSha,
+      context.headSha,
+      path,
+      size,
+      signal,
+    );
+    const manifest = await readPullRequestFilesFromSnapshots(
+      context,
+      repositoryRoot,
+      mergeBaseSha,
+      signal,
+    );
+    const indexed = files.flatMap((file) => file.paths).sort();
+    const expected = manifest
+      .flatMap((file) => [
+        file.path,
+        ...(file.previousPath === undefined ? [] : [file.previousPath]),
+      ])
+      .sort();
+    if (JSON.stringify(indexed) !== JSON.stringify(expected))
+      throw new Error("Captured diff does not match the canonical change manifest.");
+    return new PullRequestDiffArtifact(mergeBaseSha, path, size, directory, signal, files);
   } catch (error) {
     await rm(directory, { force: true, recursive: true });
     throw error;
